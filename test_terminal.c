@@ -4,6 +4,7 @@
 #include <string.h>
 #include <assert.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 
 // Rename main so we can link and test main.c static internals
@@ -45,6 +46,7 @@ static void test_term_init(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -77,6 +79,7 @@ static void test_decset_1049_alt_screen(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -105,6 +108,7 @@ static void test_decset_1047_and_47(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -135,6 +139,7 @@ static void test_decset_1048_cursor(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -161,6 +166,7 @@ static void test_esc78_and_csi_su(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -177,6 +183,7 @@ static void test_decset_25_cursor_visibility(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -189,7 +196,7 @@ static void test_scrollback_isolation(void) {
     dirty = calloc(rows, sizeof(uint8_t));
 
     // Clear history
-    for (int i = 0; i < MAX_HIST_LINES; i++) {
+    for (int i = 0; i < hist_max; i++) {
         if (history[i]) { free(history[i]); history[i] = NULL; }
     }
     hist_count = 0;
@@ -221,6 +228,7 @@ static void test_scrollback_isolation(void) {
     dirty = NULL;
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -247,6 +255,7 @@ static void test_csi_3_j_scrollback_clear(void) {
     dirty = NULL;
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -276,6 +285,7 @@ static void test_utf8_decoding(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -307,6 +317,7 @@ static void test_sgr_color_parsing(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -642,6 +653,7 @@ static void test_alt_screen_clean_colors(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -686,6 +698,7 @@ static void test_apc_sequence_filtering(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -737,6 +750,7 @@ static void test_csi_dsr_and_da(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -797,6 +811,7 @@ static void test_csi_character_editing(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -832,6 +847,7 @@ static void test_csi_line_editing(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -863,6 +879,7 @@ static void test_csi_insert_line_respects_margins(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -894,6 +911,7 @@ static void test_csi_delete_line_respects_margins(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -918,6 +936,7 @@ static void test_csi_line_editing_outside_margins_is_noop(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -938,6 +957,7 @@ static void test_synchronized_output_mode_2026(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -964,6 +984,7 @@ static void test_charset_designation_filtering(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -988,6 +1009,7 @@ static void test_esc_reverse_index(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1022,6 +1044,7 @@ static void test_wide_character_grid(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1056,6 +1079,7 @@ static void test_mouse_mode_and_sgr_toggles(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1072,6 +1096,7 @@ static void test_bracketed_paste_toggle(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1098,6 +1123,7 @@ static void test_decscusr_cursor_style(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1340,6 +1366,7 @@ static void test_decstbm_margins(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1423,6 +1450,7 @@ static void test_csi_scroll_up_down_margins(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1484,6 +1512,7 @@ static void test_bounded_margin_scroll_and_pinned_footer(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1515,6 +1544,7 @@ static void test_private_csi_does_not_set_underline(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1559,6 +1589,7 @@ static void test_double_click_word_selection(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1592,9 +1623,11 @@ static void test_modifier_keypress_preserves_selection(void) {
         XK_Alt_L, XK_Alt_R,
         XK_Scroll_Lock, XK_Caps_Lock, XK_Num_Lock
     };
+    XKeyEvent fake;
+    memset(&fake, 0, sizeof(fake));
     for (size_t i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
         assert(is_modifier_keysym(mods[i]) == 1);
-        handle_key_press_event(mods[i], 0, "", 0);
+        handle_key_common(&fake, mods[i], 0, "", 0, KBD_ACT_PRESS);
         assert(sel_start_r == 0 && sel_end_r == 0);
         assert(sel_start_c == 5 && sel_end_c == 9);
         assert(sel_text != NULL);
@@ -1604,14 +1637,14 @@ static void test_modifier_keypress_preserves_selection(void) {
     // 2. Shortcut combo Super+c (match_keybinding -> ACTION_COPY) must also preserve selection
     init_default_keybindings();
     super_mod_mask = Mod4Mask;
-    handle_key_press_event(XK_c, super_mod_mask, "", 0);
+    handle_key_common(&fake, XK_c, super_mod_mask, "", 0, KBD_ACT_PRESS);
     assert(sel_start_r == 0 && sel_end_r == 0);
     assert(sel_start_c == 5 && sel_end_c == 9);
     assert(sel_text != NULL);
     assert(strcmp(sel_text, "hello") == 0);
 
     // 3. Typing an actual character (e.g. 'a') MUST clear the selection
-    handle_key_press_event(XK_a, 0, "a", 1);
+    handle_key_common(&fake, XK_a, 0, "a", 1, KBD_ACT_PRESS);
     assert(sel_start_r == -1);
     assert(sel_start_c == -1);
     assert(sel_end_r == -1);
@@ -1620,6 +1653,7 @@ static void test_modifier_keypress_preserves_selection(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     TEST_PASS();
 }
 
@@ -1661,7 +1695,1499 @@ static void test_selection_text_growth_and_formatting(void) {
 
     free(term.primary_grid);
     free(term.alt_grid);
+    free(term.prompt_kind);
     memset(&live_term, 0, sizeof(Terminal));
+    TEST_PASS();
+}
+
+// --- Kitty keyboard protocol tests ---
+
+static int kbd_test_encode(uint32_t key, unsigned int mods, int action, const char *text,
+                           unsigned int flags, int cursor_key_mode, char *out) {
+    KbdKeyEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.key = key;
+    ev.mods = mods;
+    ev.action = action;
+    ev.text = text;
+    ev.has_text = (text != NULL);
+    return kbd_encode_key_event(&ev, cursor_key_mode, flags, out, 256);
+}
+
+static void test_kbd_flag_stack(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    assert(kbd_current_flags(&term) == 0);
+
+    // CSI > 1 u pushes disambiguate
+    feed_bytes(&term, "\x1b[>1u");
+    assert(kbd_current_flags(&term) == 1);
+
+    // query with no pty attached must not crash
+    feed_bytes(&term, "\x1b[?u");
+    assert(kbd_current_flags(&term) == 1);
+
+    // CSI = 3 ; 2 u ORs in event types
+    feed_bytes(&term, "\x1b[=3;2u");
+    assert(kbd_current_flags(&term) == 3);
+
+    // CSI = 2 ; 3 u clears event types
+    feed_bytes(&term, "\x1b[=2;3u");
+    assert(kbd_current_flags(&term) == 1);
+
+    // CSI > 15 u pushes on top of the stack
+    feed_bytes(&term, "\x1b[>15u");
+    assert(kbd_current_flags(&term) == 15);
+
+    // CSI < u pops one entry
+    feed_bytes(&term, "\x1b[<u");
+    assert(kbd_current_flags(&term) == 1);
+
+    // CSI < 5 u pops everything
+    feed_bytes(&term, "\x1b[<5u");
+    assert(kbd_current_flags(&term) == 0);
+
+    // unsupported flag bits are masked to 0x3f
+    feed_bytes(&term, "\x1b[>255u");
+    assert(kbd_current_flags(&term) == 0x3f);
+    feed_bytes(&term, "\x1b[<u");
+    assert(kbd_current_flags(&term) == 0);
+
+    // CSI = u (no parameters) clears all flags
+    feed_bytes(&term, "\x1b[>7u");
+    feed_bytes(&term, "\x1b[=u");
+    assert(kbd_current_flags(&term) == 0);
+
+    // bare CSI u still restores the cursor
+    term.cursor_x = 5; term.cursor_y = 7;
+    term.saved_cursor_x = 2; term.saved_cursor_y = 3;
+    feed_bytes(&term, "\x1b[u");
+    assert(term.cursor_x == 2 && term.cursor_y == 3);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_kbd_query_response(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+    feed_bytes(&term, "\x1b[>7u");
+
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+    feed_bytes(&term, "\x1b[?u");
+    char buf[32];
+    ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+    pty_master = saved_pty;
+    close(fds[0]);
+    close(fds[1]);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(strcmp(buf, "\x1b[?7u") == 0);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_kbd_alt_screen_isolation(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    feed_bytes(&term, "\x1b[>1u");  // main screen: disambiguate
+    feed_bytes(&term, "\x1b[?1049h");
+    assert(term.is_alt_screen == 1);
+    assert(kbd_current_flags(&term) == 0);  // alt screen starts fresh
+
+    feed_bytes(&term, "\x1b[>3u");
+    assert(kbd_current_flags(&term) == 3);
+
+    feed_bytes(&term, "\x1b[?1049l");
+    assert(term.is_alt_screen == 0);
+    assert(kbd_current_flags(&term) == 1);  // main screen flags unaffected
+
+    // like kitty: the alt stack persists across screen switches (only a full
+    // reset clears it), so re-entering the alt screen shows stale flags
+    feed_bytes(&term, "\x1b[?1049h");
+    assert(kbd_current_flags(&term) == 3);
+    feed_bytes(&term, "\x1b[<u");  // pop the stale entry
+    assert(kbd_current_flags(&term) == 0);
+
+    feed_bytes(&term, "\x1b[?1049l");
+    assert(kbd_current_flags(&term) == 1);
+
+    // 1047 switches stacks too
+    feed_bytes(&term, "\x1b[>5u");
+    feed_bytes(&term, "\x1b[?1047h");
+    assert(kbd_current_flags(&term) == 0);
+    feed_bytes(&term, "\x1b[?1047l");
+    assert(kbd_current_flags(&term) == 5);
+
+    feed_bytes(&term, "\x1b[<5u");  // clear
+    assert(kbd_current_flags(&term) == 0);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+// Length-safe comparison: return 1 if out[n] == expected
+static int kbd_enc_eq(char *out, int n, const char *expected) {
+    size_t elen = strlen(expected);
+    return n == (int)elen && memcmp(out, expected, elen) == 0;
+}
+
+static void test_kbd_encode_legacy(void) {
+    tests_run++;
+    char out[256];
+    int n;
+
+    // C0 control keys (kitty's legacy C0 table)
+    n = kbd_test_encode(KFK_ENTER, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\r"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\r"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\r"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\r"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_SHIFT | KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\r"));
+
+    n = kbd_test_encode(KFK_ESCAPE, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b"));
+    n = kbd_test_encode(KFK_ESCAPE, KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\x1b"));
+
+    n = kbd_test_encode(KFK_BACKSPACE, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x7f"));
+    n = kbd_test_encode(KFK_BACKSPACE, KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x08"));
+    n = kbd_test_encode(KFK_BACKSPACE, KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\x7f"));
+    n = kbd_test_encode(KFK_BACKSPACE, KBD_MOD_CTRL | KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\x08"));
+
+    n = kbd_test_encode(KFK_TAB, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\t"));
+    n = kbd_test_encode(KFK_TAB, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[Z"));
+    n = kbd_test_encode(KFK_TAB, KBD_MOD_SHIFT | KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\x1b[Z"));
+
+    // xterm ctrl mapping
+    n = kbd_test_encode('a', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x01"));
+    n = kbd_test_encode('z', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1a"));
+    n = kbd_test_encode(' ', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(n == 1 && out[0] == '\0');
+    n = kbd_test_encode('2', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(n == 1 && out[0] == '\0');
+    n = kbd_test_encode('8', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x7f"));
+    n = kbd_test_encode('3', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b"));
+    n = kbd_test_encode('x', KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1bx"));
+    n = kbd_test_encode('x', KBD_MOD_CTRL | KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b\x18"));
+
+    // functional keys, legacy
+    n = kbd_test_encode(KFK_UP, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[A"));
+    n = kbd_test_encode(KFK_UP, 0, KBD_ACT_PRESS, NULL, 0, 1, out);
+    assert(kbd_enc_eq(out, n, "\x1bOA"));
+    n = kbd_test_encode(KFK_UP, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[1;2A"));
+    n = kbd_test_encode(KFK_HOME, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[H"));
+    n = kbd_test_encode(KFK_HOME, 0, KBD_ACT_PRESS, NULL, 0, 1, out);
+    assert(kbd_enc_eq(out, n, "\x1bOH"));
+    n = kbd_test_encode(KFK_END, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[F"));
+    n = kbd_test_encode(KFK_INSERT, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[2~"));
+    n = kbd_test_encode(KFK_DELETE, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[3~"));
+    n = kbd_test_encode(KFK_PAGE_UP, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[5~"));
+    n = kbd_test_encode(KFK_PAGE_DOWN, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[6~"));
+    n = kbd_test_encode(KFK_F1, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1bOP"));
+    n = kbd_test_encode(KFK_F2, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1bOQ"));
+    n = kbd_test_encode(KFK_F3, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1bOR"));
+    n = kbd_test_encode(KFK_F4, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1bOS"));
+    n = kbd_test_encode(KFK_F5, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[15~"));
+    n = kbd_test_encode(KFK_F12, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[24~"));
+    n = kbd_test_encode(KFK_F13, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[57376u"));
+    n = kbd_test_encode(KFK_MENU, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[29~"));
+    n = kbd_test_encode(KFK_F1, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[1;2P"));
+
+    // text passthrough (no text-producing modifiers held)
+    assert(kbd_test_encode('a', 0, KBD_ACT_PRESS, "a", 0, 0, out) == -1);
+    // with alt held there is no text (kitty suppresses it), so legacy ESC-prefix
+    n = kbd_test_encode('a', KBD_MOD_ALT, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b" "a"));
+
+    // keypad keys are reported as normal keys in legacy mode
+    n = kbd_test_encode(KFK_KP_5, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "5"));
+    n = kbd_test_encode(KFK_KP_ENTER, 0, KBD_ACT_PRESS, NULL, 0, 0, out);
+    assert(kbd_enc_eq(out, n, "\r"));
+
+    // modifier keys are suppressed in legacy mode
+    assert(kbd_test_encode(KFK_LEFT_SHIFT, 0, KBD_ACT_PRESS, NULL, 0, 0, out) == 0);
+
+    // releases are suppressed in legacy mode
+    assert(kbd_test_encode(KFK_ENTER, 0, KBD_ACT_RELEASE, NULL, 0, 0, out) == 0);
+    assert(kbd_test_encode('a', 0, KBD_ACT_RELEASE, "a", 0, 0, out) == 0);
+
+    TEST_PASS();
+}
+
+static void test_kbd_encode_enhanced(void) {
+    tests_run++;
+    char out[256];
+    int n;
+
+    // disambiguate: previously ambiguous keys become CSI u
+    n = kbd_test_encode('a', KBD_MOD_CTRL, KBD_ACT_PRESS, NULL, KBD_FLAG_DISAMBIGUATE, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;5u"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, KBD_FLAG_DISAMBIGUATE, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[13;2u"));
+    n = kbd_test_encode(KFK_TAB, KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, KBD_FLAG_DISAMBIGUATE, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[9;2u"));
+    n = kbd_test_encode('a', KBD_MOD_CTRL | KBD_MOD_SHIFT, KBD_ACT_PRESS, NULL, KBD_FLAG_DISAMBIGUATE, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;6u"));
+    // unambiguous keys keep legacy encodings even with disambiguate
+    n = kbd_test_encode(KFK_UP, 0, KBD_ACT_PRESS, NULL, KBD_FLAG_DISAMBIGUATE, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[A"));
+
+    // event types: press/repeat/release sub-field. Text keys are sent as raw
+    // UTF-8 unless all-keys mode is on, so text-key events need both flags.
+    n = kbd_test_encode('a', 0, KBD_ACT_REPEAT, "a",
+                        KBD_FLAG_EVENT_TYPES | KBD_FLAG_ALL_KEYS, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;1:2u"));
+    n = kbd_test_encode('a', 0, KBD_ACT_RELEASE, "a",
+                        KBD_FLAG_EVENT_TYPES | KBD_FLAG_ALL_KEYS, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;1:3u"));
+    // text keys without all-keys: press/repeat stay raw text, release is CSI u
+    assert(kbd_test_encode('a', 0, KBD_ACT_REPEAT, "a", KBD_FLAG_EVENT_TYPES, 0, out) == -1);
+    n = kbd_test_encode('a', KBD_MOD_CTRL, KBD_ACT_RELEASE, NULL, KBD_FLAG_EVENT_TYPES, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;5:3u"));
+    n = kbd_test_encode(KFK_ENTER, KBD_MOD_SHIFT, KBD_ACT_RELEASE, NULL, KBD_FLAG_EVENT_TYPES, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[13;2:3u"));
+
+    // all keys as escape codes
+    n = kbd_test_encode('a', 0, KBD_ACT_PRESS, "a", KBD_FLAG_ALL_KEYS, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97u"));
+    n = kbd_test_encode('a', KBD_MOD_SHIFT, KBD_ACT_PRESS, "A", KBD_FLAG_ALL_KEYS, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;2u"));
+    n = kbd_test_encode('a', KBD_MOD_CTRL, KBD_ACT_PRESS, "\x01", KBD_FLAG_ALL_KEYS, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;5u"));
+
+    // associated text as code points in the third field (flag 16 needs flag 8)
+    n = kbd_test_encode('a', KBD_MOD_SHIFT, KBD_ACT_PRESS, "A",
+                        KBD_FLAG_ALL_KEYS | KBD_FLAG_TEXT, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[97;2;65u"));
+    n = kbd_test_encode(0, 0, KBD_ACT_PRESS, "\xc3\xa5",
+                        KBD_FLAG_ALL_KEYS | KBD_FLAG_TEXT, 0, out);
+    assert(kbd_enc_eq(out, n, "\x1b[0;;229u"));
+    // flag 16 alone is undefined: text keys still pass through as text
+    assert(kbd_test_encode('a', KBD_MOD_SHIFT, KBD_ACT_PRESS, "A", KBD_FLAG_TEXT, 0, out) == -1);
+
+    // serials as the fourth field; only on events that are reported as escape
+    // codes (a plain text key gets no serial and consumes none)
+    KbdKeyEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.key = 'a';
+    ev.action = KBD_ACT_PRESS;
+    ev.serial = 42;
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_SERIALS, out, 256);
+    assert(n == 1 && out[0] == 'a');  // raw text, no serial
+    ev.mods = KBD_MOD_CTRL;
+    // legacy ctrl+a would win without disambiguate; serials only ride on
+    // events that are actually serialized
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_SERIALS, out, 256);
+    assert(n == 1 && out[0] == '\x01');
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_SERIALS | KBD_FLAG_DISAMBIGUATE, out, 256);
+    assert(kbd_enc_eq(out, n, "\x1b[97;5;;42u"));
+
+    // alternates: shifted key sub-field (only with shift held)
+    memset(&ev, 0, sizeof(ev));
+    ev.key = 'a';
+    ev.shifted_key = 'A';
+    ev.mods = KBD_MOD_SHIFT;
+    ev.action = KBD_ACT_PRESS;
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_ALTERNATES, out, 256);
+    assert(kbd_enc_eq(out, n, "\x1b[97:65;2u"));
+    // without shift held, no alternate sub-field (and no mods -> raw text)
+    ev.mods = 0;
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_ALTERNATES, out, 256);
+    assert(n == 1 && out[0] == 'a');
+
+    // lock modifiers are reported only with enhancements that change key
+    // encoding: disambiguate keeps the caps bit, alternates-only strips it
+    memset(&ev, 0, sizeof(ev));
+    ev.key = 'a';
+    ev.mods = KBD_MOD_CTRL | KBD_MOD_CAPS;
+    ev.action = KBD_ACT_PRESS;
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_DISAMBIGUATE, out, 256);
+    assert(kbd_enc_eq(out, n, "\x1b[97;69u"));  // 1 + ctrl|caps = 69
+    n = kbd_encode_key_event(&ev, 0, KBD_FLAG_ALTERNATES, out, 256);
+    assert(kbd_enc_eq(out, n, "\x01"));  // caps stripped -> legacy ctrl+a
+
+    TEST_PASS();
+}
+
+static void test_kbd_decarm_repeat(void) {
+    tests_run++;
+
+    live_term.cols = 80;
+    live_term.rows = 24;
+    replay_mode = 0;
+    hud_message[0] = '\0';
+    scroll_offset = 0;
+    sel_active = 0;
+    sel_start_r = sel_start_c = sel_end_r = sel_end_c = -1;
+    cursor_blink_enabled = 0;
+
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int flags0 = fcntl(fds[0], F_GETFL, 0);
+    assert(fcntl(fds[0], F_SETFL, flags0 | O_NONBLOCK) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+
+    XKeyEvent fake;
+    memset(&fake, 0, sizeof(fake));
+    fake.keycode = 38;  // 'a'
+
+    // DECARM off: repeats are discarded
+    decarm_mode = 0;
+    handle_key_common(&fake, XK_a, 0, "a", 1, KBD_ACT_REPEAT);
+    char buf[32];
+    assert(read(fds[0], buf, sizeof(buf)) < 0);  // EAGAIN: nothing arrived
+
+    // DECARM on: repeats are sent as text
+    decarm_mode = 1;
+    handle_key_common(&fake, XK_a, 0, "a", 1, KBD_ACT_REPEAT);
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    assert(n == 1 && buf[0] == 'a');
+
+    pty_master = saved_pty;
+    close(fds[0]);
+    close(fds[1]);
+    decarm_mode = 1;
+    TEST_PASS();
+}
+
+
+
+// --- Polish: CJK width, ligatures, OSC 52, config knobs ---
+
+static void test_cjk_width(void) {
+    tests_run++;
+
+    // Double-width: Hanzi, kana, Hangul, fullwidth, CJK punctuation, extensions
+    assert(term_char_width(0x4E2D) == 2);  // 中
+    assert(term_char_width(0x6C49) == 2);  // 汉
+    assert(term_char_width(0x5B57) == 2);  // 字
+    assert(term_char_width(0x3042) == 2);  // あ (hiragana)
+    assert(term_char_width(0x30FC) == 2);  // ー (katakana)
+    assert(term_char_width(0xAC00) == 2);  // 가 (hangul syllable)
+    assert(term_char_width(0xFF21) == 2);  // Ａ (fullwidth)
+    assert(term_char_width(0x3002) == 2);  // 。 (CJK full stop)
+    assert(term_char_width(0x20000) == 2); // CJK Extension B
+    assert(term_char_width(0x1F600) == 2); // emoji
+
+    // Narrow
+    assert(term_char_width(0x2500) == 1);  // box drawing
+    assert(term_char_width('a') == 1);
+    assert(term_char_width(0x00E9) == 1);  // é
+
+    // Zero-width
+    assert(term_char_width(0x0301) == 0);  // combining acute
+    assert(term_char_width(0x200D) == 0);  // ZWJ
+    assert(term_char_width(0xFE0F) == 0);  // VS16
+
+    TEST_PASS();
+}
+
+static void test_cjk_grid_placement(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    // 中 in UTF-8 occupies two cells: the glyph cell plus a wide dummy
+    feed_bytes(&term, "\xe4\xb8\xad");
+    assert(term.grid[0].codepoint == 0x4E2D);
+    assert(term.grid[0].flags & FLAG_WIDE);
+    assert(term.grid[1].flags & FLAG_WIDE_DUMMY);
+    assert(term.cursor_x == 2);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    if (term.osc_buf) free(term.osc_buf);
+    TEST_PASS();
+}
+
+// HarfBuzz >= 15 no longer infers direction/script from text: a buffer that
+// was not given segment properties makes hb_shape() silently no-op and the
+// "gids" come back as the raw codepoints (this filled the screen with '<' and
+// rendered 'h' as the yen glyph on systems with HB 15.2). The render path must
+// call hb_buffer_guess_segment_properties() and verify the buffer actually
+// switched to GLYPHS mode before trusting the output.
+static void test_srgb_blend_lut(void) {
+    tests_run++;
+    init_gamma_lut();
+
+    // Endpoints must map exactly
+    assert(srgb_to_linear_lut[0] == 0);
+    assert(srgb_to_linear_lut[255] == 65535);
+    assert(linear_to_srgb_lut[0] == 0);
+    assert(linear_to_srgb_lut[65535] == 255);
+
+    // Known value: sRGB 128/255 = 0.502 -> linear ~0.216 -> ~14155 on the
+    // 0..65535 scale (differs from the old gamma-2.0 value of 128^2/255=64)
+    assert(abs((int)srgb_to_linear_lut[128] - 14155) <= 64);
+
+    // Round-trip sRGB -> linear -> sRGB stays within 1 for every byte
+    for (int i = 0; i < 256; i++) {
+        int back = linear_to_srgb_lut[srgb_to_linear_lut[i]];
+        assert(abs(back - i) <= 1);
+    }
+
+    // Blending mid-gray fg over black bg at half coverage lands between them
+    // in linear space: result should be darker than gamma-2.0 would give
+    uint32_t lin = ((uint32_t)srgb_to_linear_lut[255] * 128 + (uint32_t)srgb_to_linear_lut[0] * 127) / 255;
+    uint8_t out = linear_to_srgb_lut[lin];
+    // 0.5 linear coverage -> 0.736 sRGB -> ~188 (gamma-2.0 would give ~181)
+    assert(abs((int)out - 188) <= 8);
+
+    TEST_PASS();
+}
+
+static void test_margin_and_font_scaling(void) {
+    tests_run++;
+
+    // 1. A config padding value marks the margin as user-set, so the
+    //    kitty-style pt margin default does not override it
+    int save_px = padding_x, save_py = padding_y, save_p = padding, save_us = padding_user_set;
+    char tmp_file[] = "/tmp/dwmterm_margin_test_XXXXXX";
+    int fd = mkstemp(tmp_file);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f != NULL);
+    fprintf(f, "padding = 7\n");
+    fclose(f);
+    load_config_from_file(tmp_file);
+    unlink(tmp_file);
+    assert(padding_x == 7 && padding_user_set == 1);
+    padding_x = save_px; padding_y = save_py; padding = save_p; padding_user_set = save_us;
+
+    // 2. kitty-exact face sizing: FT_Set_Char_Size at 96 dpi resolves an
+    //    11pt face to a ~15px size with sane monospace metrics
+    if (!ft_lib) {
+        if (FT_Init_FreeType(&ft_lib) != 0) return;
+    }
+    int idx = 0;
+    char *path = resolve_font_path("JetBrainsMono Nerd Font Mono", 0, &idx);
+    if (!path) return;
+    FT_Face face;
+    if (FT_New_Face(ft_lib, path, idx, &face) != 0) { free(path); return; }
+    free(path);
+    int save_dpi = display_dpi;
+    display_dpi = 96;
+    set_face_font_size(face, 11);
+    int ppem = face->size->metrics.x_ppem;
+    assert(ppem >= 14 && ppem <= 15);  // 11pt * 96/72 = 14.67px
+    assert(FT_Load_Char(face, 'M', FT_LOAD_RENDER) == 0);
+    int adv = face->glyph->advance.x >> 6;
+    assert(adv > 0 && adv < 20);
+    display_dpi = save_dpi;
+    FT_Done_Face(face);
+
+    TEST_PASS();
+}
+
+static void test_cursor_trail(void) {
+    tests_run++;
+    CursorTrail ct;
+
+    // First observation: corners snap to the cursor, no trail
+    memset(&ct, 0, sizeof(ct));
+    int r = cursor_trail_update(&ct, 0, 0, 10, 21, 0, 1, 0.1f, 0.4f, 10, 21, 1);
+    assert(r == 0);
+    assert(!ct.active && !ct.has_pending);
+
+    // Big jump, 1ms settle threshold: move at t=1ms -> pending, not yet active
+    r = cursor_trail_update(&ct, 400, 0, 410, 21, 1000, 1, 0.1f, 0.4f, 10, 21, 1);
+    assert(ct.has_pending);
+    assert(!ct.active && r == 0);
+
+    // Still pending at t=1.5ms (only 500us held)
+    r = cursor_trail_update(&ct, 400, 0, 410, 21, 1500, 1, 0.1f, 0.4f, 10, 21, 1);
+    assert(ct.has_pending && !ct.active);
+
+    // t=2.5ms: held >= 1ms -> trail activates and needs rendering
+    r = cursor_trail_update(&ct, 400, 0, 410, 21, 2500, 1, 0.1f, 0.4f, 10, 21, 1);
+    assert(ct.active);
+    assert(r == 1);
+
+    // Corners chase; animation must converge to the target rect
+    uint64_t t = 2500;
+    int frames = 0;
+    while (r && frames < 500) {
+        t += 16000;
+        r = cursor_trail_update(&ct, 400, 0, 410, 21, t, 1, 0.1f, 0.4f, 10, 21, 1);
+        frames++;
+    }
+    assert(frames < 500);
+    assert(!ct.active);
+    for (int i = 0; i < 4; i++) {
+        float tx = (i == 0 || i == 1) ? 410.0f : 400.0f;
+        float ty = (i == 1 || i == 2) ? 21.0f : 0.0f;
+        assert(fabsf(ct.cx[i] - tx) < 5.0f);
+        assert(fabsf(ct.cy[i] - ty) < 10.5f);
+    }
+
+    // Rapid movement with no settle: threshold never met, no trail
+    memset(&ct, 0, sizeof(ct));
+    cursor_trail_update(&ct, 0, 0, 10, 21, 0, 100, 0.1f, 0.4f, 10, 21, 1);
+    for (int i = 1; i <= 10; i++) {
+        r = cursor_trail_update(&ct, i * 10, 0, i * 10 + 10, 21,
+                                (uint64_t)i * 10000, 100, 0.1f, 0.4f, 10, 21, 1);
+        assert(!ct.active);
+        assert(r == 0);
+    }
+
+    // Hidden cursor fades the trail out
+    memset(&ct, 0, sizeof(ct));
+    cursor_trail_update(&ct, 0, 0, 10, 21, 0, 1, 0.1f, 0.4f, 10, 21, 1);
+    cursor_trail_update(&ct, 400, 0, 410, 21, 2000, 1, 0.1f, 0.4f, 10, 21, 1);
+    cursor_trail_update(&ct, 400, 0, 410, 21, 3000, 1, 0.1f, 0.4f, 10, 21, 0);
+    assert(!ct.active);
+    assert(ct.opacity <= 0.0f);
+
+    TEST_PASS();
+}
+
+static void test_shape_buffer_pattern(void) {
+    if (!ft_lib) {
+        if (FT_Init_FreeType(&ft_lib) != 0) return;
+    }
+    int idx = 0;
+    char *path = resolve_font_path("JetBrainsMono Nerd Font Mono", 0, &idx);
+    if (!path) path = resolve_font_path("monospace", 0, &idx);
+    if (!path) return;  // no font on this system: skip
+    FT_Face face;
+    if (FT_New_Face(ft_lib, path, idx, &face) != 0) { free(path); return; }
+    free(path);
+    FT_Set_Pixel_Sizes(face, 0, 16);
+
+    hb_font_t *hbf = hb_ft_font_create(face, NULL);
+    if (!hbf) { FT_Done_Face(face); return; }
+
+    tests_run++;
+
+    uint32_t cp = 'h';
+    uint32_t expect_gid = FT_Get_Char_Index(face, cp);
+
+    // dwmterm's render path pattern: add codepoints, guess, shape, verify
+    hb_buffer_t *buf = hb_buffer_create();
+    hb_buffer_add_codepoints(buf, &cp, 1, 0, 1);
+    hb_buffer_guess_segment_properties(buf);
+    hb_shape(hbf, buf, NULL, 0);
+    assert(hb_buffer_get_content_type(buf) == HB_BUFFER_CONTENT_TYPE_GLYPHS);
+    unsigned glen = 0;
+    hb_glyph_info_t *gi = hb_buffer_get_glyph_infos(buf, &glen);
+    assert(glen == 1);
+    assert(gi[0].codepoint == expect_gid);
+
+    hb_buffer_destroy(buf);
+    hb_font_destroy(hbf);
+    FT_Done_Face(face);
+    TEST_PASS();
+}
+
+static void test_ligature_ranges(void) {
+    tests_run++;
+
+    // A ligature glyph covering two cells: "=>" shaped to one glyph at
+    // cluster 0, next glyph at cluster 2.
+    hb_glyph_info_t gi[2] = {{0}, {0}};
+    gi[0].codepoint = 100;
+    gi[0].cluster = 0;
+    gi[1].codepoint = 101;
+    gi[1].cluster = 2;
+    int gids[2], starts[2], ends[2];
+    int mapped = term_ligature_ranges(gi, 2, 3, gids, starts, ends);
+    assert(mapped == 2);
+    assert(gids[0] == 100 && starts[0] == 0 && ends[0] == 2);
+    assert(gids[1] == 101 && starts[1] == 2 && ends[1] == 3);
+
+    // Plain run: each glyph owns exactly its cell
+    hb_glyph_info_t pj[3] = {{0}, {0}, {0}};
+    for (int i = 0; i < 3; i++) { pj[i].codepoint = 10 + i; pj[i].cluster = (unsigned)i; }
+    int pg[3], ps[3], pe[3];
+    mapped = term_ligature_ranges(pj, 3, 3, pg, ps, pe);
+    assert(mapped == 3);
+    for (int i = 0; i < 3; i++) {
+        assert(ps[i] == i && pe[i] == i + 1);
+    }
+
+    // Out-of-range clusters are skipped
+    hb_glyph_info_t og[1] = {{0}};
+    og[0].codepoint = 5;
+    og[0].cluster = 7;
+    int ogids[1], ostart[1], oend[1];
+    mapped = term_ligature_ranges(og, 1, 3, ogids, ostart, oend);
+    assert(mapped == 0);
+
+    TEST_PASS();
+}
+
+static void test_osc52_clipboard(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    free(sel_text);
+    sel_text = NULL;
+
+    // Standard form: OSC 52 ; c ; base64 ST
+    feed_bytes(&term, "\x1b]52;c;SGVsbG8=\x07");
+    assert(sel_text != NULL && strcmp(sel_text, "Hello") == 0);
+
+    // Primary form decodes the same way (owner setting needs a display)
+    free(sel_text);
+    sel_text = NULL;
+    feed_bytes(&term, "\x1b]52;p;V29ybGQ=\x1b\\");
+    assert(sel_text != NULL && strcmp(sel_text, "World") == 0);
+
+    // Legacy form without a where field
+    free(sel_text);
+    sel_text = NULL;
+    feed_bytes(&term, "\x1b]52;TEVHQUNZ\x07");
+    assert(sel_text != NULL && strcmp(sel_text, "LEGACY") == 0);
+
+    // Query with no display open must not crash or change state
+    feed_bytes(&term, "\x1b]52;c;?\x07");
+    assert(clipboard_fetch_mode == CLIPBOARD_FETCH_NONE);
+
+    // Payload far larger than the old fixed 1024-byte OSC buffer
+    free(sel_text);
+    sel_text = NULL;
+    char big_b64[6000];
+    // 2000 'A' chars base64-encoded (computed at test-write time)
+    snprintf(big_b64, sizeof(big_b64), "QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE=");
+    char seq[6200];
+    snprintf(seq, sizeof(seq), "\x1b]52;c;%s\x07", big_b64);
+    feed_bytes(&term, seq);
+    assert(sel_text != NULL && strlen(sel_text) == 2000);
+    for (int i = 0; i < 2000; i++) assert(sel_text[i] == 'A');
+
+    free(sel_text);
+    sel_text = NULL;
+    free(term.osc_buf);
+    term.osc_buf = NULL;
+    term.osc_cap = 0;
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_polish_config_parsing(void) {
+    tests_run++;
+
+    char tmp_file[] = "/tmp/dwmterm_polish_test_XXXXXX";
+    int fd = mkstemp(tmp_file);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f != NULL);
+    fprintf(f, "hinting = light\n");
+    fprintf(f, "opacity = 0.85\n");
+    fprintf(f, "scrollback = 1234\n");
+    fclose(f);
+
+    load_config_from_file(tmp_file);
+    unlink(tmp_file);
+
+    assert(hinting_mode == 1);
+    assert(window_opacity > 0.84 && window_opacity < 0.86);
+    assert(hist_max == 1234);
+
+    // Reset to defaults for subsequent tests
+    hinting_mode = 2;
+    window_opacity = 1.0;
+    hist_max = 8192;
+
+    TEST_PASS();
+}
+
+
+// --- Mouse: click-to-move-cursor at shell prompt (OSC 133) ---
+
+static void free_test_term(Terminal *t) {
+    free(t->primary_grid);
+    free(t->alt_grid);
+    free(t->prompt_kind);
+    free(t->osc_buf);
+    memset(t, 0, sizeof(*t));
+}
+
+static void test_prompt_marking(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    // 133;A marks a prompt start at the cursor line
+    term.cursor_y = 20;
+    feed_bytes(&term, "\x1b]133;A\x07");
+    assert(term.prompt_kind[20] == PK_PROMPT_START);
+
+    // 133;C marks command output
+    term.cursor_y = 21;
+    feed_bytes(&term, "\x1b]133;C\x07");
+    assert(term.prompt_kind[21] == PK_OUTPUT_START);
+
+    // fish's preexec form with cmdline payload
+    term.cursor_y = 22;
+    feed_bytes(&term, "\x1b]133;C;cmdline_url=https%3A%2F%2Fx\x1b\\");
+    assert(term.prompt_kind[22] == PK_OUTPUT_START);
+
+    // Secondary prompt (k=s)
+    term.cursor_y = 23;
+    feed_bytes(&term, "\x1b]133;A;k=s\x07");
+    assert(term.prompt_kind[23] == PK_SECONDARY_PROMPT);
+
+    // click_events / special_key tokens
+    term.cursor_y = 19;
+    feed_bytes(&term, "\x1b]133;A;click_events=1;special_key=1\x07");
+    assert(term.prompt_kind[19] == PK_PROMPT_START);
+    assert(prompt_supports_click_events == 1);
+    assert(prompt_relative_click == 0);
+    assert(prompt_special_keys == 1);
+
+    // click_events=2 sets relative mode
+    feed_bytes(&term, "\x1b]133;A;click_events=2\x07");
+    assert(prompt_relative_click == 1);
+
+    // A fresh 133;A resets the prompt settings (kitty behavior)
+    feed_bytes(&term, "\x1b]133;A\x07");
+    assert(prompt_supports_click_events == 0);
+    assert(prompt_relative_click == 0);
+    assert(prompt_special_keys == 0);
+
+    // 133;B and 133;D carry no line state
+    uint8_t before = term.prompt_kind[19];
+    feed_bytes(&term, "\x1b]133;B\x07");
+    feed_bytes(&term, "\x1b]133;D;0\x07");
+    assert(term.prompt_kind[19] == before);
+
+    // Alt screen marks are ignored
+    term.is_alt_screen = 1;
+    term.cursor_y = 10;
+    feed_bytes(&term, "\x1b]133;A\x07");
+    assert(term.prompt_kind[10] == PK_NONE);
+    term.is_alt_screen = 0;
+
+    // Scroll moves prompt marks with the lines
+    term.cursor_y = 23;  // last line
+    feed_bytes(&term, "\x1b]133;A\x07");   // line 23 marked
+    feed_bytes(&term, "\n");                // scrolls up 1 line
+    assert(term.prompt_kind[22] == PK_PROMPT_START);  // mark moved up
+
+    free_test_term(&term);
+    TEST_PASS();
+}
+
+static void test_cursor_at_prompt(void) {
+    tests_run++;
+    term_init(&live_term, 80, 24);
+    cols = 80;
+    rows = 24;
+
+    live_term.prompt_kind[20] = PK_PROMPT_START;
+    live_term.cursor_y = 22;
+    live_term.cursor_visible = 1;
+    assert(cursor_at_a_shell_prompt() == 20);
+
+    // Output between prompt and cursor disqualifies
+    live_term.prompt_kind[21] = PK_OUTPUT_START;
+    assert(cursor_at_a_shell_prompt() == -1);
+    live_term.prompt_kind[21] = PK_NONE;
+
+    // Secondary prompt also counts
+    live_term.prompt_kind[20] = PK_SECONDARY_PROMPT;
+    assert(cursor_at_a_shell_prompt() == 20);
+
+    // Alt screen and invisible cursor disqualify
+    live_term.prompt_kind[20] = PK_PROMPT_START;
+    live_term.is_alt_screen = 1;
+    assert(cursor_at_a_shell_prompt() == -1);
+    live_term.is_alt_screen = 0;
+    live_term.cursor_visible = 0;
+    assert(cursor_at_a_shell_prompt() == -1);
+    live_term.cursor_visible = 1;
+
+    free_test_term(&live_term);
+    TEST_PASS();
+}
+
+static void test_count_arrow_presses(void) {
+    tests_run++;
+    term_init(&live_term, 80, 24);
+    cols = 80;
+    rows = 24;
+
+    // "abcd" on line 20, cursor at end of text
+    for (int i = 0; i < 4; i++) {
+        live_term.grid[20 * 80 + i] = (Cell){'a' + i, COLOR_FG, COLOR_BG, 0};
+    }
+    live_term.cursor_x = 4;
+    live_term.cursor_y = 20;
+
+    // Click before the cursor on the same line: LEFT presses, count = cells
+    // between click and cursor
+    int key_right = 99;
+    int n = count_arrow_presses(2, 20, &key_right);
+    assert(n == 2);
+    assert(key_right == 0);  // LEFT
+
+    // Click after the cursor, past the text: dwmterm fills cleared cells
+    // with spaces (text), so the walk counts them; the shell's line editor
+    // clamps extra presses at end-of-line, so overcounting is harmless
+    n = count_arrow_presses(10, 20, &key_right);
+    assert(n == 6);  // cells 4..9 are spaces
+    assert(key_right == 1);  // RIGHT
+
+    // Double-width char counts as a single press
+    live_term.grid[20 * 80 + 0] = (Cell){0x4E2D, COLOR_FG, COLOR_BG, FLAG_WIDE};
+    live_term.grid[20 * 80 + 1] = (Cell){0, COLOR_FG, COLOR_BG, FLAG_WIDE_DUMMY};
+    live_term.grid[20 * 80 + 2] = (Cell){'x', COLOR_FG, COLOR_BG, 0};
+    live_term.cursor_x = 3;
+    n = count_arrow_presses(0, 20, &key_right);
+    assert(n == 2);  // wide char (1 press) + 'x' (1 press)
+    assert(key_right == 0);
+
+    // Blank line above the cursor contributes one press
+    live_term.cursor_x = 0;
+    live_term.cursor_y = 21;
+    // line 20 still has content; clear it to make the walk cross a blank line
+    for (int i = 0; i < 80; i++) {
+        live_term.grid[20 * 80 + i] = (Cell){' ', COLOR_FG, COLOR_BG, 0};
+    }
+    // ' ' is text (codepoint != 0), so line 20 counts fully; use truly empty:
+    for (int i = 0; i < 80; i++) {
+        live_term.grid[20 * 80 + i] = (Cell){0, COLOR_FG, COLOR_BG, 0};
+    }
+    n = count_arrow_presses(0, 20, &key_right);
+    // walk: line 20 all empty (skip), blank line -> +1; line 21 x=0..0 -> cursor at (0,21): x_limit=0, loop doesn't run, found=0 -> +1
+    assert(n == 2);
+    assert(key_right == 0);
+
+    free_test_term(&live_term);
+    TEST_PASS();
+}
+
+static void test_shell_integration_config(void) {
+    tests_run++;
+    char tmp_file[] = "/tmp/dwmterm_si_test_XXXXXX";
+    int fd = mkstemp(tmp_file);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f != NULL);
+    fprintf(f, "shell_integration = false\n");
+    fclose(f);
+
+    load_config_from_file(tmp_file);
+    unlink(tmp_file);
+    assert(shell_integration == 0);
+
+    shell_integration = 1;  // reset
+    TEST_PASS();
+}
+
+static void test_cpl_cnl_cursor_movement(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    // Write three lines so there is content to move over
+    feed_bytes(&term, "L1\nL2\nL3\n");
+    assert(term.cursor_y == 3);
+
+    // CPL (CSI 2 F): up 2 lines, column reset to 0 (pacman multibar uses this)
+    feed_bytes(&term, "\x1b[2F");
+    assert(term.cursor_y == 1);
+    assert(term.cursor_x == 0);
+    feed_bytes(&term, "XX");
+    assert(term.grid[1 * 80 + 0].codepoint == 'X');
+    assert(term.grid[1 * 80 + 1].codepoint == 'X');
+
+    // CNL (CSI 3 E): down 3 lines, column reset
+    feed_bytes(&term, "\x1b[3E");
+    assert(term.cursor_y == 4);
+    assert(term.cursor_x == 0);
+
+    // Clamping: CPL past the top stops at row 0
+    feed_bytes(&term, "\x1b[99F");
+    assert(term.cursor_y == 0);
+    // CNL past the bottom stops at the last row
+    feed_bytes(&term, "\x1b[99E");
+    assert(term.cursor_y == 23);
+
+    // Zero parameter behaves as 1
+    feed_bytes(&term, "\x1b[0F");
+    assert(term.cursor_y == 22);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_deferred_autowrap(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    // Fill the line exactly: the 80th char leaves the cursor in the
+    // deferred-wrap state on the last cell.
+    char line[81];
+    memset(line, 'A', 80);
+    line[80] = '\0';
+    feed_bytes(&term, line);
+    assert(term.cursor_x == 79);
+    assert(term.wrap_pending == 1);
+    assert(term.grid[79].codepoint == 'A');
+
+    // LF clears the pending state (foot terminal.c:term_linefeed, matched by
+    // kitty): the cursor moves down but stays on the margin cell.
+    feed_bytes(&term, "\n");
+    assert(term.cursor_y == 1);
+    assert(term.cursor_x == 79);
+    assert(term.wrap_pending == 0);
+
+    // The next char lands in the margin cell of the new line and re-arms
+    // the deferred wrap.
+    feed_bytes(&term, "B");
+    assert(term.grid[1 * 80 + 79].codepoint == 'B');
+    assert(term.wrap_pending == 1);
+
+    // The char after that wraps to col 0 of the following line (one LF)
+    feed_bytes(&term, "C");
+    assert(term.cursor_y == 2);
+    assert(term.cursor_x == 1);
+    assert(term.grid[2 * 80 + 0].codepoint == 'C');
+
+    // CR clears the pending state without moving down
+    feed_bytes(&term, "\x1b[2J\x1b[H");
+    feed_bytes(&term, line);
+    assert(term.wrap_pending == 1);
+    feed_bytes(&term, "\r");
+    assert(term.cursor_x == 0);
+    assert(term.wrap_pending == 0);
+    feed_bytes(&term, "D");
+    assert(term.grid[0].codepoint == 'D');
+    assert(term.cursor_y == 0);
+
+    // Explicit cursor movement clears the pending state
+    feed_bytes(&term, "\x1b[2J\x1b[H");
+    feed_bytes(&term, line);
+    assert(term.wrap_pending == 1);
+    feed_bytes(&term, "\x1b[5;1H");
+    assert(term.wrap_pending == 0);
+    feed_bytes(&term, "E");
+    assert(term.grid[4 * 80 + 0].codepoint == 'E');
+
+    // Backspace clears it too
+    feed_bytes(&term, "\x1b[2J\x1b[H");
+    feed_bytes(&term, line);
+    feed_bytes(&term, "\b");
+    assert(term.wrap_pending == 0);
+    assert(term.cursor_x == 78);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_pacman_multibar_protocol(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+
+    // Replay pacman 7.x's multibar download protocol (src/pacman/callback.c
+    // + util.c): each package gets a name line + a bar line, and progress
+    // updates are steered with CNL/CPL to the bar's own line.
+    char bar[80];
+    memset(bar, '#', 79);
+    bar[79] = '\0';
+
+    // pkg0: name on row 0, bar on row 1 (CR after the LF: pacman always
+    // steers with CNL/CPL, which reset the column)
+    feed_bytes(&term, "pkg0\n\r");
+    assert(term.cursor_y == 1);
+    assert(term.cursor_x == 0);
+    feed_bytes(&term, bar);      // fills cols 0-78 of row 1
+    feed_bytes(&term, "\r");     // fill_progress ends with CR
+    feed_bytes(&term, "\n");     // cursor to row 2
+    assert(term.cursor_y == 2);
+
+    // pkg1: CNL down to row 4 (pacman's move_end), name + bar
+    feed_bytes(&term, "\x1b[2E");
+    assert(term.cursor_y == 4);
+    feed_bytes(&term, "pkg1\n\r");
+    feed_bytes(&term, bar);
+    feed_bytes(&term, "\r");
+    feed_bytes(&term, "\n");
+    assert(term.cursor_y == 6);
+
+    // progress tick for pkg0: CPL(4) from row 5... cursor is on row 6 after
+    // the LF; goto_bar(0) from cursor_lineno 6 -> CPL 6 - wait, pacman counts
+    // relative to its own bookkeeping; emulate: move to row 1 and rewrite.
+    feed_bytes(&term, "\x1b[6F");
+    assert(term.cursor_y == 0);
+    feed_bytes(&term, "\x1b[E");  // CNL 1 -> row 1 (the bar line)
+    assert(term.cursor_y == 1);
+    memset(bar, '%', 79);
+    feed_bytes(&term, bar);
+    feed_bytes(&term, "\r");
+
+    // pkg0's bar line must now contain '%' (the in-place update landed)
+    int ok = 1;
+    for (int c = 0; c < 79; c++) {
+        if (term.grid[1 * 80 + c].codepoint != '%') { ok = 0; break; }
+    }
+    assert(ok);
+    // pkg1's bar line is untouched
+    ok = 1;
+    for (int c = 0; c < 79; c++) {
+        if (term.grid[5 * 80 + c].codepoint != '#') { ok = 0; break; }
+    }
+    assert(ok);
+
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+// ===================== Edge-case hardening tests =====================
+
+static void free_term(Terminal *t) {
+    free(t->primary_grid); t->primary_grid = NULL;
+    free(t->alt_grid); t->alt_grid = NULL;
+    free(t->prompt_kind); t->prompt_kind = NULL;
+    free(t->osc_buf); t->osc_buf = NULL;
+}
+
+// Truncated escape sequences must not wedge the parser: the next valid input
+// has to work again.
+static void test_truncated_sequences_resync(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 80, 24);
+
+    // ESC alone at end of input
+    feed_bytes(&t, "A\x1B");
+    // CSI with params but no final byte
+    feed_bytes(&t, "\x1B[10;20");
+    // OSC terminated only later: until then everything is swallowed
+    feed_bytes(&t, "\x1B]0;unterminated title");
+    feed_bytes(&t, "\x07");
+    // Valid input afterwards must still work
+    feed_bytes(&t, "X\r\nY");
+
+    // After resync the parser is functional: 'X' printed, CRLF moved us down.
+    assert(t.state == STATE_NORMAL);
+    assert(t.cursor_y == 1);
+    free_term(&t);
+    TEST_PASS();
+}
+
+// CAN/SUB cancel an in-flight sequence and resync.
+static void test_can_sub_cancel(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 80, 24);
+
+    feed_bytes(&t, "\x1B[10;20\x18");   // CSI cancelled by CAN
+    assert(t.state == STATE_NORMAL);
+    feed_bytes(&t, "\x1B]0;x\x1A");     // OSC cancelled by SUB
+    assert(t.state == STATE_NORMAL);
+    feed_bytes(&t, "Z");
+    assert(t.grid[0].codepoint == 'Z');
+    free_term(&t);
+    TEST_PASS();
+}
+
+// Huge CSI parameters must clamp, never overflow int (UB).
+static void test_huge_csi_params_clamped(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 80, 24);
+
+    // CUP with astronomic row/col
+    feed_bytes(&t, "\x1B[999999999999;999999999999H");
+    assert(t.cursor_y == 23);
+    assert(t.cursor_x == 79);
+
+    // More digits than can fit: accumulation must saturate, not wrap.
+    // Single param: row clamps, column takes the CUP default (0).
+    feed_bytes(&t, "\x1B[9999999999999999999999999999H");
+    assert(t.cursor_y == 23);
+    assert(t.cursor_x == 0);
+    // Both params huge: both clamp
+    feed_bytes(&t, "\x1B[999999999999;99999999999999999999H");
+    assert(t.cursor_y == 23);
+    assert(t.cursor_x == 79);
+
+    // DECSTBM with huge values falls back to full screen
+    feed_bytes(&t, "\x1B[999999999999;999999999999r");
+    assert(t.top_margin == 0);
+    assert(t.bottom_margin == 23);
+
+    // Scroll up/down with huge counts: clamped to region size
+    for (int r = 0; r < 24; r++) feed_bytes(&t, "filler line\r\n");
+    feed_bytes(&t, "\x1B[999999999999S");
+    feed_bytes(&t, "\x1B[999999999999T");
+    free_term(&t);
+    TEST_PASS();
+}
+
+// A 1x1 terminal must survive everything.
+static void test_tiny_terminal_1x1(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 1, 1);
+
+    feed_bytes(&t, "ABCD\r\nEFGH\nIJKL");
+    feed_bytes(&t, "\x1B[2J\x1B[H\x1B[?1049h\x1B[?1049l");
+    feed_bytes(&t, "\x1B[1;1H\x1B[99;99H\x1B[M\x1B[2K\r");
+    feed_bytes(&t, "\t\t\t\b\b\b");
+    assert(t.cursor_x == 0);
+    assert(t.cursor_y == 0);
+    free_term(&t);
+    TEST_PASS();
+}
+
+// Invalid UTF-8 must never crash: overlongs, surrogates, >U+10FFFF,
+// truncated multibyte sequences.
+static void test_invalid_utf8_handling(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 80, 24);
+
+    // Overlong NUL (C0 80)
+    feed_bytes(&t, "\xC0\x80");
+    // Surrogate half (ED A0 80 = U+D800)
+    feed_bytes(&t, "\xED\xA0\x80");
+    // Above Unicode max (F5 80 80 80 = U+140000)
+    feed_bytes(&t, "\xF5\x80\x80\x80");
+    // Truncated 2-byte start followed by ASCII: sequence dropped, parser resyncs
+    feed_bytes(&t, "\xC2" "A");
+    // Lone continuation bytes
+    feed_bytes(&t, "\x80\x81\x82");
+    // Valid after the mess
+    feed_bytes(&t, "OK\r\n");
+
+    assert(t.state == STATE_NORMAL);
+    assert(t.utf8_remain == 0);
+    assert(t.cursor_y == 1);  // the OK line landed on row 1
+    free_term(&t);
+    TEST_PASS();
+}
+
+// get_cell must return blanks for out-of-range coordinates instead of OOB.
+static void test_get_cell_bounds(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 10, 5);
+    for (int i = 0; i < 50; i++) t.grid[i] = (Cell){'x', COLOR_FG, COLOR_BG, 0};
+
+    live_term = t;
+    cols = 10;
+    rows = 5;
+    scroll_offset = 0;
+
+    assert(get_cell(0, 0).codepoint == 'x');
+    assert(get_cell(-1, 0).codepoint == ' ');
+    assert(get_cell(0, -1).codepoint == ' ');
+    assert(get_cell(5, 0).codepoint == ' ');    // row == rows
+    assert(get_cell(0, 10).codepoint == ' ');   // col == cols
+    assert(get_cell(999, 999).codepoint == ' ');
+
+    // Scrollback path with empty history: everything beyond the screen is blank
+    scroll_offset = 100;
+    assert(get_cell(0, 0).codepoint == ' ');
+    assert(get_cell(4, 0).codepoint == ' ');
+    scroll_offset = 0;
+
+    // Don't free t.grid via free_term (live_term aliases it); restore then free
+    live_term.grid = NULL;
+    live_term.primary_grid = NULL;
+    live_term.alt_grid = NULL;
+    free_term(&t);
+    TEST_PASS();
+}
+
+// Cursor actions at grid extremes.
+static void test_cursor_boundary_actions(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 10, 5);
+
+    // Backspace at col 0 stays at col 0
+    t.cursor_x = 0;
+    feed_bytes(&t, "\b\b\b");
+    assert(t.cursor_x == 0);
+
+    // Tab from col 8 wraps past a 10-col line
+    t.cursor_x = 8;
+    feed_bytes(&t, "\t");
+    assert(t.cursor_x == 0 && t.cursor_y == 1);
+
+    // Fill the line exactly: the 10th char arms wrap_pending, cursor rests
+    // at cols-1 (deferred autowrap)
+    t.cursor_x = 0; t.cursor_y = 0;
+    feed_bytes(&t, "1234567890");
+    assert(t.cursor_x == 9);
+    assert(t.wrap_pending == 1);
+    // Next printable wraps to col 0 of row 1 with exactly one LF
+    feed_bytes(&t, "Z");
+    assert(t.cursor_x == 1);
+    assert(t.cursor_y == 1);
+    assert(t.wrap_pending == 0);
+
+    // Wide char needing the last two columns: cursor at col 9 forces the
+    // wrap before writing
+    t.cursor_x = 9; t.cursor_y = 2;
+    feed_bytes(&t, "\xE4\xBD\xA0");  // 你 (wide)
+    assert(t.cursor_y == 3);
+
+    free_term(&t);
+    TEST_PASS();
+}
+
+// Inverted / degenerate scroll margins fall back to the full screen.
+static void test_degenerate_margins(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 10);
+
+    // top >= bot is rejected -> full screen
+    feed_bytes(&t, "\x1B[5;3r");
+    assert(t.top_margin == 0 && t.bottom_margin == 9);
+
+    // bot >= rows is rejected
+    feed_bytes(&t, "\x1B[1;99r");
+    assert(t.top_margin == 0 && t.bottom_margin == 9);
+
+    // valid margins stick
+    feed_bytes(&t, "\x1B[2;8r");
+    assert(t.top_margin == 1 && t.bottom_margin == 7);
+
+    // scrolling within the region works
+    for (int r = 0; r < 10; r++) feed_bytes(&t, "line\r\n");
+    feed_bytes(&t, "\x1B[2;8r\x1B[3S");
+    free_term(&t);
+    TEST_PASS();
+}
+
+// OSC 52 with malformed base64 must not crash or produce garbage state.
+static void test_osc52_malformed(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 5);
+
+    // Invalid base64 characters
+    feed_bytes(&t, "\x1B[9;9H");  // park the cursor away from origin
+    feed_bytes(&t, "\x1B]52;c;!!!not-base64!!!\x07");
+    // Empty data
+    feed_bytes(&t, "\x1B]52;c;\x07");
+    // Query form (no dpy in tests -> must be a no-op, not a crash)
+    feed_bytes(&t, "\x1B]52;c;?\x07");
+    // Truncated base64 (1 char)
+    feed_bytes(&t, "\x1B]52;c;A\x07");
+
+    assert(t.state == STATE_NORMAL);
+    free_term(&t);
+    TEST_PASS();
+}
+
+// An OSC longer than OSC_BUF_MAX must be dropped, not overflow the buffer.
+static void test_osc_oversize_dropped(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 5);
+
+    // Feed > 4MB of OSC payload in two chunks: the buffer caps at
+    // OSC_BUF_MAX and drops the partial sequence.
+    size_t chunk = 1024 * 1024;
+    unsigned char *big = malloc(chunk + 1);
+    assert(big);
+    memset(big, 'x', chunk);
+    feed_bytes(&t, "\x1B]0;");
+    for (size_t i = 0; i < chunk + 512; i++) {
+        term_put_byte_internal(&t, big[i % (chunk + 1)], 1);
+    }
+    feed_bytes(&t, "\x07");
+    free(big);
+
+    // Parser resynced and still functional
+    assert(t.state == STATE_NORMAL);
+    feed_bytes(&t, "after");
+    assert(t.state == STATE_NORMAL);
+    free_term(&t);
+    TEST_PASS();
+}
+
+// Reflow must clamp cursors, reset margins, and clear stale wrap state.
+static void test_reflow_clamps_cursor(void) {
+    tests_run++;
+    // Set up the global terminals as the app does at startup
+    term_init(&live_term, 80, 24);
+    term_init(&replay_term, 80, 24);
+    cols = 80;
+    rows = 24;
+    char_w = 10;
+    char_h = 20;
+    padding_x = 2;
+    padding_y = 2;
+    win_w = 80 * 10 + 4;   // 800
+    win_h = 24 * 20 + 4;   // 484
+    free(dirty);
+    dirty = calloc(rows, sizeof(uint8_t));
+    dirty_cap = rows;
+    assert(dirty);
+
+    live_term.cursor_x = 79;
+    live_term.cursor_y = 23;
+    live_term.wrap_pending = 1;
+    live_term.top_margin = 5;
+    live_term.bottom_margin = 20;
+    replay_term.cursor_x = 79;
+    replay_term.cursor_y = 23;
+
+    // Shrink the window: 20 cols x 6 rows
+    win_w = 20 * 10 + 4;
+    win_h = 6 * 20 + 4;
+    reflow_terminal();
+
+    assert(cols == 20);
+    assert(rows == 6);
+    assert(live_term.cursor_x <= 19);
+    assert(live_term.cursor_y <= 5);
+    assert(live_term.wrap_pending == 0);
+    assert(live_term.top_margin == 0);
+    assert(live_term.bottom_margin == 5);
+    assert(replay_term.cursor_x <= 19);
+    assert(replay_term.cursor_y <= 5);
+
+    // Grow again: 100 x 30
+    win_w = 100 * 10 + 4;
+    win_h = 30 * 20 + 4;
+    reflow_terminal();
+    assert(cols == 100);
+    assert(rows == 30);
+    assert(live_term.cursor_x < 100);
+    assert(live_term.cursor_y < 30);
+
+    // Cleanup globals
+    free(live_term.primary_grid); live_term.primary_grid = NULL;
+    free(live_term.alt_grid); live_term.alt_grid = NULL;
+    free(live_term.prompt_kind); live_term.prompt_kind = NULL;
+    free(live_term.osc_buf); live_term.osc_buf = NULL;
+    free(replay_term.primary_grid); replay_term.primary_grid = NULL;
+    free(replay_term.alt_grid); replay_term.alt_grid = NULL;
+    free(replay_term.prompt_kind); replay_term.prompt_kind = NULL;
+    free(replay_term.osc_buf); replay_term.osc_buf = NULL;
+    free(dirty); dirty = NULL; dirty_cap = 0;
+    cols = DEFAULT_COLS;
+    rows = DEFAULT_ROWS;
+    TEST_PASS();
+}
+
+// SGR with out-of-range color params must clamp, not index OOB.
+static void test_sgr_extreme_params(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 5);
+
+    // 256-color with huge index
+    feed_bytes(&t, "\x1B[38;5;999999m");
+    // Truecolor with huge components
+    feed_bytes(&t, "\x1B[38;2;999999;999999;999999m");
+    // Underline color with huge index
+    feed_bytes(&t, "\x1B[58;5;999999m");
+    // Reset still works afterwards
+    feed_bytes(&t, "\x1B[0mHello");
+    assert(t.grid[0].codepoint == 'H');
+    free_term(&t);
+    TEST_PASS();
+}
+
+// REP (CSI b) with a huge repeat count must clamp to something sane.
+static void test_rep_huge_count(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 5);
+
+    feed_bytes(&t, "A\x1B[999999999999b");
+    // Row 0 must still be within bounds and the parser resynced
+    assert(t.state == STATE_NORMAL);
+    feed_bytes(&t, "\r\nB");
+    assert(t.cursor_y == 1);
+    free_term(&t);
+    TEST_PASS();
+}
+
+// DCS/APC/PM sequences are swallowed without corrupting state.
+static void test_dcs_apc_swallowed(void) {
+    tests_run++;
+    Terminal t;
+    term_init(&t, 20, 5);
+
+    // DCS with arbitrary payload, terminated by ST
+    feed_bytes(&t, "\x1BPq#0some data\x1B\\");
+    // APC (kitty graphics-ish) terminated by ST
+    feed_bytes(&t, "\x1B_Graw=data\x1B\\");
+    // APC terminated by BEL
+    feed_bytes(&t, "\x1B_Mmore\x07");
+    // Unterminated DCS then CAN
+    feed_bytes(&t, "\x1BPunterminated\x18");
+
+    assert(t.state == STATE_NORMAL);
+    feed_bytes(&t, "visible");
+    assert(t.grid[0].codepoint == 'v');
+    free_term(&t);
     TEST_PASS();
 }
 
@@ -1714,6 +3240,42 @@ int main(void) {
     test_double_click_word_selection();
     test_modifier_keypress_preserves_selection();
     test_selection_text_growth_and_formatting();
+    test_kbd_flag_stack();
+    test_kbd_query_response();
+    test_kbd_alt_screen_isolation();
+    test_kbd_encode_legacy();
+    test_kbd_encode_enhanced();
+    test_kbd_decarm_repeat();
+    test_cjk_width();
+    test_cjk_grid_placement();
+    test_srgb_blend_lut();
+    test_margin_and_font_scaling();
+    test_cursor_trail();
+    test_shape_buffer_pattern();
+    test_ligature_ranges();
+    test_osc52_clipboard();
+    test_polish_config_parsing();
+    test_prompt_marking();
+    test_cursor_at_prompt();
+    test_count_arrow_presses();
+    test_shell_integration_config();
+    test_cpl_cnl_cursor_movement();
+    test_deferred_autowrap();
+    test_pacman_multibar_protocol();
+    test_truncated_sequences_resync();
+    test_can_sub_cancel();
+    test_huge_csi_params_clamped();
+    test_tiny_terminal_1x1();
+    test_invalid_utf8_handling();
+    test_get_cell_bounds();
+    test_cursor_boundary_actions();
+    test_degenerate_margins();
+    test_osc52_malformed();
+    test_osc_oversize_dropped();
+    test_reflow_clamps_cursor();
+    test_sgr_extreme_params();
+    test_rep_huge_count();
+    test_dcs_apc_swallowed();
 
     printf("====================================================\n");
     printf("All %d/%d tests passed successfully!\n", tests_passed, tests_run);

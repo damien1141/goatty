@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- goatty: terminal window -->
+  <rect x="24" y="24" width="464" height="464" rx="56" fill="#0F0F11"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="54.5" fill="none" stroke="#26262B" stroke-width="3"/>
+
+  <!-- goat -->
+  <g fill="#CCD0D9">
+    <!-- horns -->
+    <path d="M 206 232 C 170 198, 146 158, 146 106 C 146 98, 152 96, 155 104 C 164 152, 184 198, 218 230 Z"/>
+    <path d="M 306 232 C 342 198, 366 158, 366 106 C 366 98, 360 96, 357 104 C 348 152, 328 198, 294 230 Z"/>
+    <!-- ears -->
+    <path d="M 194 250 C 166 244, 150 254, 148 268 C 162 268, 182 262, 196 256 Z"/>
+    <path d="M 318 250 C 346 244, 362 254, 364 268 C 350 268, 330 262, 316 256 Z"/>
+    <!-- head -->
+    <path d="M 192 244 C 187 198, 217 178, 256 178 C 295 178, 325 198, 320 244 C 328 294, 303 356, 256 362 C 209 356, 184 294, 192 244 Z"/>
+    <!-- beard -->
+    <path d="M 247 358 C 245 382, 250 398, 256 408 C 262 398, 267 382, 265 358 Z"/>
+  </g>
+
+  <!-- goat eyes: distinctive horizontal pupils -->
+  <rect x="211" y="268" width="35" height="16" rx="8" fill="#0F0F11"/>
+  <rect x="266" y="268" width="35" height="16" rx="8" fill="#0F0F11"/>
+  <rect x="217" y="272.5" width="10" height="7" rx="3.5" fill="#CCD0D9"/>
+  <rect x="272" y="272.5" width="10" height="7" rx="3.5" fill="#CCD0D9"/>
+
+  <!-- terminal prompt accent -->
+  <path d="M 92 428 l 20 15 l -20 15" fill="none" stroke="#CCD0D9" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>
+  <rect x="122" y="445" width="28" height="13" rx="2" fill="#CCD0D9" opacity="0.9"/>
+</svg>

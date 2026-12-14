@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Goatty
+GenericName=Terminal Emulator
+Comment=Ultra-minimal, low-latency CPU-framebuffer terminal for DWM and Wayland
+Exec=goatty
+Icon=goatty
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupWMClass=goatty

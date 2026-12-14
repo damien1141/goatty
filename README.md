@@ -1,312 +1,106 @@
-# Fork of [dwmterm](github.com/Abs313a/dwmterm) that adds window class override
-
 <p align="center">
-  <strong>An ultra-minimal, sub-millisecond latency CPU-framebuffer terminal engineered for dynamic window managers, Suckless <code>dwm</code>, and <a href="https://github.com/ChrisTitusTech/dwm-titus"><code>dwm-titus</code></a>.</strong>
+  <img src="assets/goatty-icon.svg" alt="goatty" width="96">
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Language-C99-00599C?logo=c" alt="C99">
-  <img src="https://img.shields.io/badge/Rendering-MIT--SHM%20CPU-success" alt="MIT-SHM">
-  <img src="https://img.shields.io/badge/RSS%20Memory-%3C15%20MB-blue" alt="RSS Memory">
-  <img src="https://img.shields.io/badge/Binary%20Size-56%20KB-orange" alt="Binary Size">
-  <img src="https://img.shields.io/badge/Philosophy-Suckless-lightgrey" alt="Suckless">
-  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License">
-</p>
+# goatty
+
+A minimal terminal emulator written in C. X11 and native Wayland, CPU framebuffer
+rendering, no GPU and no language runtime.
 
 <p align="center">
-  <img src="assets/11.png" alt="DWM-Terminal Default" width="48%">&nbsp;
-  <img src="assets/22.png" alt="DWM-Terminal Customized" width="48%">
+  <img src="assets/screenshot.png" alt="goatty" width="720">
 </p>
 
----
+A fork of [dwmterm](https://github.com/Abs313a/dwmterm).
 
-## ⚡ Why DWM-Terminal?
+## Features
 
-Modern terminal emulators (Alacritty, Kitty, WezTerm, Ghostty) rely on heavy GPU rendering pipelines, OpenGL/Vulkan contexts, and large language runtimes (Rust, Zig, Lua) that consume **60–180 MB of RAM** per instance. Conversely, classic minimalist terminals like `st` require source-code patch stacks just to obtain basic conveniences like scrollback, font zooming, and clipboard sharing.
+- Single-file C implementation, MIT-SHM (X11) or wl_shm (Wayland) presentation
+- Backend picked automatically: Wayland when `WAYLAND_DISPLAY` is set, X11 otherwise
+- 8192 lines of scrollback by default, configurable up to 262144
+- F1 flight recorder: scrub session history, export to asciinema v2
+- Truecolor, 256 colors, DEC alternate screen, mouse reporting, SGR/legacy mouse modes
+- Kitty keyboard protocol, CSI-u encoding, per-screen flag stacks
+- HarfBuzz shaping with ligature support, locale-independent CJK width tables
+- Clipboard on both backends: Wayland clipboard + primary selection, X11 selections, OSC 52
+- Cursor trail animation, deferred autowrap, CPL/CNL, full pacman multibar compatibility
+- Click-to-move cursor via OSC 133 prompt marks
+- Config and colors files with SIGUSR1 live reload
+- Bundled JetBrainsMono Nerd Font, installed system-wide by `make install`
+- WM_CLASS `goatty` / `Goatty` for dwm swallowing and taskbar grouping
 
-**`dwmterm` delivers the best of both worlds:**
-- **Zero GPU Overhead**: Renders through direct **MIT-SHM shared memory CPU framebuffers**, avoiding compositor latency, GPU context switching, and rendering glitches.
-- **Microscopic Footprint**: ~**12 MB Resident Set Size (RSS)** and a compiled static binary size of just **56 KB**.
-- **Built-in Power Features**: Native PTY "time machine" scrubber, dynamic runtime font zoom, bundled **Meslo Nerd Font**, and native dynamic theming.
+## Performance
 
----
+Measured on one machine, same shell workload:
 
-## 🚀 Key Features
+| Metric | goatty | kitty 0.51 |
+|---|---|---|
+| Memory (PSS) | ~7 MB | ~98 MB |
+| Memory (RSS, typical window) | ~12 MB | ~160 MB |
+| Binary | 148 KB stripped | ~35 MB |
+| GPU required | no | yes |
 
-* **⚡ MIT-SHM Shared Memory Blitting**: Bypasses raw X11 socket overhead by rendering directly into shared framebuffer memory via `XShmPutImage`, achieving over 45,000 lines/sec burst ingestion.
-* **🪟 Native DWM Swallowing**: Pre-configured `WM_CLASS` (`dwmterm` / `Dwmterm`) designed for instant, zero-friction window swallowing in `dwm` (`isterminal = 1`).
-* **🎨 Quickshell & DWM Bar Integration**: Sets compliant EWMH properties (`_NET_WM_PID`, UTF-8 `_NET_WM_NAME`) and embeds 32-bit ARGB window icons (`_NET_WM_ICON` at 16×16 and 32×32) for native taskbars and Quickshell widgets.
-* **⏱️ Interactive PTY Flight Recorder ("Time Machine")**: Press `F1` at any time to freeze terminal state and scrub backwards through your session history with an on-screen HUD scrubber, or export your session to asciinema v2 `.cast` format.
-* **🔡 Bundled Meslo Nerd Font**: Ships with official `MesloLGS Nerd Font` and automatically installs system-wide to `/usr/local/share/fonts/TTF/` with fontconfig cache refresh, making it instantly usable by DWM, Quickshell, and dmenu.
-* **📐 DPI-Aware Typography**: Dynamic display DPI detection ensures true typographical point scaling, with strict monospace fallback filtering.
-* **🎨 Dynamic Palette & Theming**: Built-in standard 16-color ANSI palette on pitch black background (`#000000`) with runtime reload support via `${XDG_CONFIG_HOME:-~/.config}/dwmterm/colors` and `SIGUSR1`, integrating seamlessly with `dwm-titus`'s `themes.toml` and `theme-apply.sh`.
-* **🖥️ Alternate Screen & ANSI Truecolor**: Full 24-bit RGB truecolor support, `DECSET 1049/1047/47` alternate buffer swapping for `vim`, `htop`, `tmux`, and smooth mouse wheel translation.
-* **📋 X11 Selection & OSC 52**: Click-and-drag mouse highlighting, PRIMARY middle-click paste, and bidirectional OSC 52 clipboard synchronization.
+## Build
 
----
+Dependencies: gcc, make, pkg-config, libX11, libXext, freetype2, fontconfig.
+Optional for the native Wayland backend: wayland-client, xkbcommon.
 
-## 📊 Performance Comparison
+Arch:
 
-| Metric | `dwmterm` | `st` (patched) | `Alacritty` | `Kitty` |
-| :--- | :--- | :--- | :--- | :--- |
-| **Architecture** | C99 (MIT-SHM) | C99 (Xlib) | Rust (OpenGL) | C/Python (OpenGL) |
-| **Idle Memory (RSS)** | **~12 MB** | ~14 MB | ~65 MB | ~95 MB |
-| **Binary Size** | **56 KB** | ~48 KB | ~18 MB | ~35 MB |
-| **GPU Dependency** | **None** | None | Yes (OpenGL) | Yes (OpenGL) |
-| **DWM Swallowing** | **Built-in** | Requires patch | Manual config | Incompatible |
-| **Flight Recorder HUD** | **Built-in (F1)** | None | None | None |
-| **Font Bundling** | **Meslo Nerd Font** | System-only | System-only | System-only |
-
----
-
-## 🛠️ Installation
-
-### 1. Install Dependencies
-
-**Arch Linux / CachyOS / Manjaro:**
-```bash
-sudo pacman -S gcc make pkgconf libx11 libxext freetype2 fontconfig
+```sh
+sudo pacman -S gcc make pkgconf libx11 libxext freetype2 fontconfig wayland xkbcommon
 ```
 
-**Debian / Ubuntu / Linux Mint / Pop!_OS:**
-```bash
-sudo apt install build-essential pkg-config libx11-dev libxext-dev libfreetype6-dev libfontconfig1-dev
+Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential pkg-config libx11-dev libxext-dev libfreetype6-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev
 ```
 
-**Fedora / RHEL:**
-```bash
-sudo dnf install gcc make pkgconf-pkg-config libX11-devel libXext-devel freetype-devel fontconfig-devel
+Fedora:
+
+```sh
+sudo dnf install gcc make pkgconf-pkg-config libX11-devel libXext-devel freetype-devel fontconfig-devel wayland-devel libxkbcommon-devel
 ```
 
-### 2. Build & Install
+Build and install:
 
-```bash
-git clone https://github.com/damien1141/dwmterm.git
-cd dwmterm
+```sh
+git clone https://github.com/damien1141/goatty.git
+cd goatty
 make
 sudo make install
 ```
 
-To install to a custom directory or package staging root:
-```bash
-make install PREFIX=/usr DESTDIR=/tmp/pkg-root
-```
+Remove with `sudo make uninstall`.
 
-To uninstall:
-```bash
-sudo make uninstall
-```
+## Configuration
 
----
+User config lives in `~/.config/dwmterm/config`, colors in
+`~/.config/dwmterm/colors`. See `config.example` and `colors.example` in the repo.
+Send SIGUSR1 to a running goatty to reload the colors without restarting.
 
-## 🪟 DWM Integration
-
-### dwm-titus (`window-rules.toml` & `hotkeys.toml`)
-
-In [dwm-titus](https://github.com/ChrisTitusTech/dwm-titus), configuration is parsed dynamically from TOML (zero recompilation needed):
-
-1. **Window Swallowing (`window-rules.toml`):**
-   Add `Dwmterm` to your `window-rules.toml`:
-   ```toml
-   rules = [
-     { class="Dwmterm", isterminal=1 },
-   ]
-   ```
-
-2. **Spawn Shortcut (`hotkeys.toml`):**
-   In `dwm-titus`, the Windows / Super key is referenced as `"SUPER"`. Bind `dwmterm` to `Super + Return`:
-   ```toml
-   { mod="SUPER", key="Return", desc="Terminal", func="spawn", exec=["dwmterm"] }
-   ```
-
-### Vanilla DWM (`config.h`)
-
-In traditional `dwm`, define `MODKEY` as `Mod4Mask` (Super / Windows key) and add the swallowing rule and spawn binding in `config.h`:
-
-```c
-/* Mod4Mask = Super/Windows key (recommended), Mod1Mask = Alt key (suckless default) */
-#define MODKEY Mod4Mask
-
-static const Rule rules[] = {
-    /* class      instance    title       tags mask     isfloating   isterminal noswallow monitor */
-    { "Dwmterm",  NULL,       NULL,       0,            0,           1,         0,        -1 },
-};
-
-static const char *termcmd[] = { "dwmterm", NULL };
-
-static Key keys[] = {
-    { MODKEY, XK_Return, spawn, {.v = termcmd } },
-};
-```
-
-### Hyprland / Wayland Integration
-
-When running under Wayland compositors (such as Hyprland) that manage universal clipboard shortcuts, tag `dwmterm` as a terminal in your window rules so the compositor forwards `CTRL + Insert` / `SHIFT + Insert` rather than intercepting `SUPER + C` as `CTRL + C` (`^C`):
-
-**`~/.config/hypr/hyprland.conf`:**
-```ini
-windowrulev2 = tag +terminal, class:^([dD]wmterm)$
-```
-
----
-
-## ⌨️ Keybindings Reference
-
-| Keybinding | Action |
-| :--- | :--- |
-| `F1` / `Ctrl` + `Shift` + `R` | **Toggle Flight Recorder ("Time Machine") Scrubber** |
-| `Left` / `Right` | Step backward / forward through terminal timeline (in scrubber mode) |
-| `Home` / `End` | Jump to beginning / return to live output (in scrubber mode) |
-| `Escape` / `q` | Exit scrubber mode and return to interactive prompt |
-| `Ctrl` + `Shift` + `C` / `Super` + `C` / `Ctrl` + `Insert` | Copy selection to CLIPBOARD |
-| `Ctrl` + `Shift` + `V` / `Super` + `V` / `Shift` + `Insert` | Paste from CLIPBOARD |
-| `Mouse Left Drag` | Highlight text to copy (PRIMARY & CLIPBOARD) |
-| `Mouse Middle Click`| Paste text from PRIMARY selection |
-| `Ctrl` + `+` (or `=`) | Increase font size by 2pt |
-| `Ctrl` + `-` | Decrease font size by 2pt |
-| `Ctrl` + `0` | Reset font size to default configured size |
-| `Shift` + `PageUp` | Scroll up in terminal history |
-| `Shift` + `PageDown` | Scroll down in terminal history |
-| `Shift` + `Return` | Send CSI-u modified Return (`\e[13;2u`) |
-| `Alt` + `Shift` + `Return` | Send CSI-u modified Return (`\e[13;4u`) |
-
----
-
-## 💻 Command-Line Usage
+Defaults worth knowing:
 
 ```
-Usage: dwmterm [options] [-e <cmd> [args...]]
-
-Options:
-  -e <cmd> [args...]             Execute command with arguments instead of shell
-  -T, -t <title>                 Override initial window title
-  -d, --working-directory <dir>  Set starting working directory
-  -s, --font-size <pt>           Set initial font size in points (6-72)
-  -f, --font <family>            Set font family name
-  -p, --padding <px>             Set internal window padding in pixels (0-100)
-  -v, --version                  Display version information and exit
-  -h, --help                     Display this help message and exit
-```
-
-Examples:
-```bash
-# Launch a dedicated top monitor
-dwmterm -T "Process Monitor" -e btop
-
-# Open terminal in a specific directory (e.g. file manager action)
-dwmterm --working-directory /var/log
-
-# Run a detached build log
-dwmterm -e make -j4
-
-# Launch into standard shell
-dwmterm
-```
-
----
-
-## ⚙️ Configuration
-
-`dwmterm` supports persistent user preferences in `${XDG_CONFIG_HOME:-~/.config}/dwmterm/config`:
-
-```ini
-# ~/.config/dwmterm/config
-
-# Typography
-font_size = 12
-font_family = MesloLGS Nerd Font
-
-# Window Padding (internal margins in pixels)
-# padding_x = 14
-# padding_y = 14
-
-# Cursor Styling & Blinking
-# cursor_style = block       # bar (beam), block, or underline
-# cursor_blink = true        # true or false (500ms cycle)
-
-# Custom Keybindings
-# Supported modifiers: super / mod / mod4 / win / cmd, ctrl, shift, alt / mod1
-# Supported actions:   copy, paste, none (unbind)
+# font_size = 11
+# font_family = JetBrainsMono Nerd Font
+# cursor_style = bar          # bar, block, underline
+# cursor_blink = true
+# cursor_trail = 1            # settle ms before a jump animates, 0 = off
+# scrollback_lines = 8192
 # keybind = super+c = copy
-# keybind = super+v = paste
 ```
 
-### Settings Reference
+## Default keys
 
-#### Typography & Layout
-* `font_size` (`-s, --font-size <pt>`): Font size in points (6–72, default: 12), scaled automatically to match display DPI.
-* `font_family` (`-f, --font <family>`): Primary font family name with strict monospace fallback cascade.
-* `padding` (`-p, --padding <px>`): Uniform internal window margin in pixels (0–100, default: 12).
-* `-c, --class <name>` (`-c, --class <name>`): Set window class and instance name.
-* `padding_x` / `window-padding-x`: Independent horizontal window margin in pixels.
-* `padding_y` / `window-padding-y`: Independent vertical window margin in pixels.
+| Action | Keys |
+|---|---|
+| Copy | Ctrl+Shift+C, Super+C, Ctrl+Insert, Super+Insert |
+| Paste | Ctrl+Shift+V, Super+V, Shift+Insert, middle click |
+| Time machine | F1 or Ctrl+Shift+R, then arrows/hjkl to scrub, e to export |
+| Font zoom | Ctrl+Plus / Ctrl+Minus / Ctrl+0 |
 
-#### Cursor Styling & Animation
-* `cursor_style` (`cursor-style`, `cursor_shape`): Visual cursor shape:
-  * `bar` / `beam` / `line` (default vertical beam)
-  * `block` (solid rectangular cell)
-  * `underline` (horizontal bottom rule)
-* `cursor_blink` (`cursor-blink`, `cursor-style-blink`): Enable or disable cursor blinking (`true` / `false`). Runs a 500ms blink interval and automatically snaps back to solid visible on keypress or incoming PTY stream.
-* **DECSCUSR Standard Compliance:** Escape sequences like `DECSCUSR 0` (`\e[0 q`) dynamically revert to your configured cursor style and blink preference rather than forcing a terminal reset to default beam.
+## License
 
-#### Keybindings & Modifier Auto-Discovery
-* `keybind = <combo> = <action>`: Assign a key combination to an action (`copy` or `paste`). Multiple lines can be defined.
-* `keybind = <combo> = none`: Unbind a default or custom shortcut.
-* **Supported Modifiers:** `super`, `mod`, `mod4`, `win`, `cmd`, `ctrl`, `shift`, `alt`, `mod1`.
-* **Automatic Detection:** `dwmterm` automatically queries `XGetModifierMapping` at startup to detect which modifier index maps to `Super` / `Mod4` and `Alt` / `Mod1`, guaranteeing exact matching on X11 and XWayland.
-* **Lock Sanitization:** Key press evaluation strips CapsLock (`LockMask`) and NumLock (`Mod2Mask`) so shortcuts trigger consistently even when locks are enabled.
-
-### CLI Overrides
-```bash
-dwmterm -s 14                         # Launch with custom 14pt font size
-dwmterm -f "JetBrainsMono Nerd Font"  # Launch with custom font
-dwmterm -p 16                         # Launch with 16px internal padding
-dwmterm -d ~/Projects                 # Launch in specific directory
-dwmterm -T "Server Log" -e htop       # Launch with custom title running a command
-```
-
----
-
-## 🎨 Theme & Palette Customization
-
-`dwmterm` defaults to a pitch black background (`#000000`) and standard 16-color ANSI palette with a fixed white cursor out-of-the-box. It automatically detects and hot-reloads active desktop themes (such as `dwm-titus` or dynamic system palettes).
-
-To force a static color palette override, define your palette in `${XDG_CONFIG_HOME:-~/.config}/dwmterm/colors` (a starter template is available in `colors.example`):
-
-```ini
-# ~/.config/dwmterm/colors
-background   = #000000
-foreground   = #E5E5E5
-selection    = #444444
-selection_fg = #FFFFFF
-
-color0  = #000000
-color1  = #CD0000
-color2  = #00CD00
-color3  = #CDCD00
-color4  = #0000EE
-color5  = #CD00CD
-color6  = #00CDCD
-color7  = #E5E5E5
-color8  = #7F7F7F
-color9  = #FF0000
-color10 = #00FF00
-color11 = #FFFF00
-color12 = #5C5CFF
-color13 = #FF00FF
-color14 = #00FFFF
-color15 = #FFFFFF
-```
-
-### Live Theme Reloading
-To reload colors on-the-fly across all running `dwmterm` windows without restarting or losing session state:
-```bash
-kill -SIGUSR1 $(pgrep -x dwmterm)
-```
-
-
----
-
-## 📜 License
-
-Distributed under the MIT License. See `LICENSE` for details.
+MIT. See LICENSE.

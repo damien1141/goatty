@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/XKBlib.h>
+#include <X11/XF86keysym.h>
 #include <ctype.h>
 #include <X11/extensions/XShm.h>
 #include <sys/ipc.h>
@@ -30,6 +32,8 @@
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
+#include <hb.h>
+#include <hb-ft.h>
 
 #ifndef DATADIR
 #define DATADIR "/usr/local/share"
@@ -42,39 +46,43 @@
 #define DEFAULT_COLS 90
 #define DEFAULT_ROWS 28
 #define DEFAULT_PADDING 12
+// kitty's window_margin_width default from the user's config, in points;
+// converted to pixels with the display DPI once it is known
+#define DEFAULT_MARGIN_PT 21.75
 static int padding = DEFAULT_PADDING;
 static int padding_x = DEFAULT_PADDING;
 static int padding_y = DEFAULT_PADDING;
+static int padding_user_set = 0;
 #define CLEAN_MASK(s) ((s) & ~(LockMask | Mod2Mask))
-#define MAX_HIST_LINES 4096
+#define MAX_HIST_CAP 262144  // absolute scrollback capacity ceiling
 
 // Default Palette
-#define DEFAULT_COLOR_BG      0x00000000 // Pitch Black
-#define DEFAULT_COLOR_FG      0x00E5E5E5 // Standard Light Gray / White
+#define DEFAULT_COLOR_BG      0x000F0F11 // Awesthetic dark frosted
+#define DEFAULT_COLOR_FG      0x00CCD0D9 // Awesthetic light gray
 #define DEFAULT_COLOR_CURSOR  0x00FFFFFF // Fixed White
-#define DEFAULT_COLOR_SEL_BG  0x00444444 // Neutral Dark Gray
-#define DEFAULT_COLOR_SEL_FG  0x00FFFFFF // Pure White
-#define DEFAULT_COLOR_HUD_BG  0x00444444 // Neutral Dark Gray (Scrubber HUD)
-#define DEFAULT_COLOR_HUD_FG  0x00FFFFFF // Pure White
+#define DEFAULT_COLOR_SEL_BG  0x008AB4F8 // Awesthetic accent blue
+#define DEFAULT_COLOR_SEL_FG  0x000F0F11 // Dark text on accent
+#define DEFAULT_COLOR_HUD_BG  0x001A1A1D // Matches palette color0
+#define DEFAULT_COLOR_HUD_FG  0x00CCD0D9 // Matches palette foreground
 
-// Standard Xterm / ANSI 16-Color Palette
+// Standard ANSI 16-color palette — "Awesthetic Pro - Dark Frosted"
 static const uint32_t default_ansi_palette[16] = {
-    0x00000000, // 0:  Black
-    0x00CD0000, // 1:  Red
-    0x0000CD00, // 2:  Green
-    0x00CDCD00, // 3:  Yellow
-    0x000000EE, // 4:  Blue
-    0x00CD00CD, // 5:  Magenta
-    0x0000CDCD, // 6:  Cyan
-    0x00E5E5E5, // 7:  White
-    0x007F7F7F, // 8:  Bright Black (Gray)
-    0x00FF0000, // 9:  Bright Red
-    0x0000FF00, // 10: Bright Green
-    0x00FFFF00, // 11: Bright Yellow
-    0x005C5CFF, // 12: Bright Blue
-    0x00FF00FF, // 13: Bright Magenta
-    0x0000FFFF, // 14: Bright Cyan
-    0x00FFFFFF  // 15: Bright White
+    0x001A1A1D, // 0:  Black
+    0x009C474C, // 1:  Red
+    0x00589979, // 2:  Green
+    0x00D4A85C, // 3:  Yellow
+    0x008AB4F8, // 4:  Blue (accent)
+    0x00B48EAD, // 5:  Magenta
+    0x006BB8D4, // 6:  Cyan
+    0x00CCD0D9, // 7:  White
+    0x00212125, // 8:  Bright Black
+    0x00F85E4D, // 9:  Bright Red
+    0x007AB89A, // 10: Bright Green
+    0x00F1CF8A, // 11: Bright Yellow
+    0x00A8CCFA, // 12: Bright Blue
+    0x00D4A6D0, // 13: Bright Magenta
+    0x008AD4F0, // 14: Bright Cyan
+    0x00EBF0FF  // 15: Bright White
 };
 
 static uint32_t color_bg = DEFAULT_COLOR_BG;
@@ -93,24 +101,33 @@ static uint32_t color_hud_fg = DEFAULT_COLOR_HUD_FG;
 #define COLOR_HUD_FG color_hud_fg
 
 static uint32_t ansi_palette[16] = {
-    0x002E3440, 0x00BF616A, 0x00A3BE8C, 0x00EBCB8B,
-    0x0081A1C1, 0x00B48EAD, 0x0088C0D0, 0x00E5E9F0,
-    0x004C566A, 0x00BF616A, 0x00A3BE8C, 0x00EBCB8B,
-    0x0081A1C1, 0x00B48EAD, 0x008FBCBB, 0x00ECEFF4
+    0x001A1A1D, 0x009C474C, 0x00589979, 0x00D4A85C,
+    0x008AB4F8, 0x00B48EAD, 0x006BB8D4, 0x00CCD0D9,
+    0x00212125, 0x00F85E4D, 0x007AB89A, 0x00F1CF8A,
+    0x00A8CCFA, 0x00D4A6D0, 0x008AD4F0, 0x00EBF0FF
 };
 
-// Fast Perceptual Gamma (~2.0) Blending LUTs
-static uint16_t sq_lut[256];
-static uint8_t sqrt_lut[65536];
+// sRGB <-> linear conversion LUTs for gamma-correct text blending.
+// Kitty blends glyphs in linear space on Linux (its text_composition_strategy
+// default is the identity there); a gamma-2.0 square/sqrt approximation crushes
+// dark backgrounds differently and softens glyph edges, so we use the true
+// sRGB transfer function. srgb_to_linear_lut maps an sRGB byte to linear on a
+// 0..65535 scale; linear_to_srgb_lut maps that scale back to an sRGB byte.
+static uint16_t srgb_to_linear_lut[256];
+static uint8_t linear_to_srgb_lut[65536];
 static int gamma_lut_inited = 0;
 
 static void init_gamma_lut(void) {
     if (gamma_lut_inited) return;
     for (int i = 0; i < 256; i++) {
-        sq_lut[i] = (uint16_t)(i * i);
+        double v = i / 255.0;
+        double lin = (v <= 0.04045) ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+        srgb_to_linear_lut[i] = (uint16_t)(lin * 65535.0 + 0.5);
     }
     for (int i = 0; i < 65536; i++) {
-        sqrt_lut[i] = (uint8_t)(sqrt((double)i) + 0.5);
+        double v = i / 65535.0;
+        double srgb = (v <= 0.0031308) ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+        linear_to_srgb_lut[i] = (uint8_t)(srgb * 255.0 + 0.5);
     }
     gamma_lut_inited = 1;
 }
@@ -127,6 +144,154 @@ static void handle_sigusr1(int sig) {
 #define FLAG_INVERSE    (1 << 2)
 #define FLAG_WIDE       (1 << 3)
 #define FLAG_WIDE_DUMMY (1 << 4)
+
+// ============================================================================
+// Kitty Keyboard Protocol (progressive enhancement)
+// Ported from kitty's key_encoding.c / keys.c / screen.c flag stack:
+// https://sw.kovidgoyal.net/kitty/keyboard-protocol/
+// ============================================================================
+
+// Enhancement flags (set by the application via CSI = flags ; mode u)
+#define KBD_FLAG_DISAMBIGUATE 1u    // 0b1:      report ambiguous keys as CSI u
+#define KBD_FLAG_EVENT_TYPES  2u    // 0b10:     report press/repeat/release events
+#define KBD_FLAG_ALTERNATES   4u    // 0b100:    report shifted/alternate keys
+#define KBD_FLAG_ALL_KEYS     8u    // 0b1000:   report all keys as escape codes
+#define KBD_FLAG_TEXT         16u   // 0b10000:  report associated text
+#define KBD_FLAG_SERIALS      32u   // 0b100000: report event serial numbers
+#define KBD_SUPPORTED_FLAGS   0x3fu
+#define KBD_FLAG_STACK_SIZE   8
+#define KBD_KEY_BUFFER_SIZE   256
+
+// Protocol modifier bitfield (wire encoding is bitfield + 1)
+#define KBD_MOD_SHIFT   1u
+#define KBD_MOD_ALT     2u
+#define KBD_MOD_CTRL    4u
+#define KBD_MOD_SUPER   8u
+#define KBD_MOD_HYPER   16u
+#define KBD_MOD_META    32u
+#define KBD_MOD_CAPS    64u
+#define KBD_MOD_NUMLOCK 128u
+#define KBD_LOCK_MASK   (KBD_MOD_CAPS | KBD_MOD_NUMLOCK)
+
+// Key event types
+#define KBD_ACT_PRESS   0
+#define KBD_ACT_REPEAT  1
+#define KBD_ACT_RELEASE 2
+
+// Functional key codes, Unicode PUA range (same values as kitty/GLFW)
+#define KFK_FIRST               0xE000u
+#define KFK_LAST                0xE06Eu
+#define KFK_ESCAPE              0xe000u
+#define KFK_ENTER               0xe001u
+#define KFK_TAB                 0xe002u
+#define KFK_BACKSPACE           0xe003u
+#define KFK_INSERT              0xe004u
+#define KFK_DELETE              0xe005u
+#define KFK_LEFT                0xe006u
+#define KFK_RIGHT               0xe007u
+#define KFK_UP                  0xe008u
+#define KFK_DOWN                0xe009u
+#define KFK_PAGE_UP             0xe00au
+#define KFK_PAGE_DOWN           0xe00bu
+#define KFK_HOME                0xe00cu
+#define KFK_END                 0xe00du
+#define KFK_CAPS_LOCK           0xe00eu
+#define KFK_SCROLL_LOCK         0xe00fu
+#define KFK_NUM_LOCK            0xe010u
+#define KFK_PRINT_SCREEN        0xe011u
+#define KFK_PAUSE               0xe012u
+#define KFK_MENU                0xe013u
+#define KFK_F1                  0xe014u
+#define KFK_F2                  0xe015u
+#define KFK_F3                  0xe016u
+#define KFK_F4                  0xe017u
+#define KFK_F5                  0xe018u
+#define KFK_F6                  0xe019u
+#define KFK_F7                  0xe01au
+#define KFK_F8                  0xe01bu
+#define KFK_F9                  0xe01cu
+#define KFK_F10                 0xe01du
+#define KFK_F11                 0xe01eu
+#define KFK_F12                 0xe01fu
+#define KFK_F13                 0xe020u
+#define KFK_F14                 0xe021u
+#define KFK_F15                 0xe022u
+#define KFK_F16                 0xe023u
+#define KFK_F17                 0xe024u
+#define KFK_F18                 0xe025u
+#define KFK_F19                 0xe026u
+#define KFK_F20                 0xe027u
+#define KFK_F21                 0xe028u
+#define KFK_F22                 0xe029u
+#define KFK_F23                 0xe02au
+#define KFK_F24                 0xe02bu
+#define KFK_F25                 0xe02cu
+#define KFK_F26                 0xe02du
+#define KFK_F27                 0xe02eu
+#define KFK_F28                 0xe02fu
+#define KFK_F29                 0xe030u
+#define KFK_F30                 0xe031u
+#define KFK_F31                 0xe032u
+#define KFK_F32                 0xe033u
+#define KFK_F33                 0xe034u
+#define KFK_F34                 0xe035u
+#define KFK_F35                 0xe036u
+#define KFK_KP_0                0xe037u
+#define KFK_KP_1                0xe038u
+#define KFK_KP_2                0xe039u
+#define KFK_KP_3                0xe03au
+#define KFK_KP_4                0xe03bu
+#define KFK_KP_5                0xe03cu
+#define KFK_KP_6                0xe03du
+#define KFK_KP_7                0xe03eu
+#define KFK_KP_8                0xe03fu
+#define KFK_KP_9                0xe040u
+#define KFK_KP_DECIMAL          0xe041u
+#define KFK_KP_DIVIDE           0xe042u
+#define KFK_KP_MULTIPLY         0xe043u
+#define KFK_KP_SUBTRACT         0xe044u
+#define KFK_KP_ADD              0xe045u
+#define KFK_KP_ENTER            0xe046u
+#define KFK_KP_EQUAL            0xe047u
+#define KFK_KP_SEPARATOR        0xe048u
+#define KFK_KP_LEFT             0xe049u
+#define KFK_KP_RIGHT            0xe04au
+#define KFK_KP_UP               0xe04bu
+#define KFK_KP_DOWN             0xe04cu
+#define KFK_KP_PAGE_UP          0xe04du
+#define KFK_KP_PAGE_DOWN        0xe04eu
+#define KFK_KP_HOME             0xe04fu
+#define KFK_KP_END              0xe050u
+#define KFK_KP_INSERT           0xe051u
+#define KFK_KP_DELETE           0xe052u
+#define KFK_KP_BEGIN            0xe053u
+#define KFK_MEDIA_PLAY          0xe054u
+#define KFK_MEDIA_PAUSE         0xe055u
+#define KFK_MEDIA_PLAY_PAUSE    0xe056u
+#define KFK_MEDIA_REVERSE       0xe057u
+#define KFK_MEDIA_STOP          0xe058u
+#define KFK_MEDIA_FAST_FORWARD  0xe059u
+#define KFK_MEDIA_REWIND        0xe05au
+#define KFK_MEDIA_TRACK_NEXT    0xe05bu
+#define KFK_MEDIA_TRACK_PREVIOUS 0xe05cu
+#define KFK_MEDIA_RECORD        0xe05du
+#define KFK_LOWER_VOLUME        0xe05eu
+#define KFK_RAISE_VOLUME        0xe05fu
+#define KFK_MUTE_VOLUME         0xe060u
+#define KFK_LEFT_SHIFT          0xe061u
+#define KFK_LEFT_CONTROL        0xe062u
+#define KFK_LEFT_ALT            0xe063u
+#define KFK_LEFT_SUPER          0xe064u
+#define KFK_LEFT_HYPER          0xe065u
+#define KFK_LEFT_META           0xe066u
+#define KFK_RIGHT_SHIFT         0xe067u
+#define KFK_RIGHT_CONTROL       0xe068u
+#define KFK_RIGHT_ALT           0xe069u
+#define KFK_RIGHT_SUPER         0xe06au
+#define KFK_RIGHT_HYPER         0xe06bu
+#define KFK_RIGHT_META          0xe06cu
+#define KFK_ISO_LEVEL3_SHIFT    0xe06du
+#define KFK_ISO_LEVEL5_SHIFT    0xe06eu
 
 typedef struct {
     uint32_t codepoint;
@@ -151,10 +316,14 @@ typedef struct {
     Cell *alt_grid;
     Cell *grid;
     int is_alt_screen;
+    uint8_t *prompt_kind;  // per-line OSC 133 prompt marks (primary screen)
 
     int cols, rows;
     int cursor_x, cursor_y;
     int saved_cursor_x, saved_cursor_y;
+    int wrap_pending;         // deferred auto-wrap: cursor sits on the last cell,
+                              // next printable char wraps to col 0 of the next line
+    int saved_wrap_pending;   // wrap_pending captured by ESC 7
     int top_margin, bottom_margin;
     int cursor_visible;
     uint32_t cur_fg, cur_bg;
@@ -166,11 +335,17 @@ typedef struct {
     int csi_has_param;
     int csi_private;
 
-    char osc_buf[1024];
+    char *osc_buf;  // lazily allocated; grows for large OSC 52 payloads
     size_t osc_len;
+    size_t osc_cap;
 
     uint32_t utf8_cp;
     int utf8_remain;
+
+    // Kitty keyboard protocol: flag stack, one per screen (like kitty)
+    uint8_t kbd_flags_main[KBD_FLAG_STACK_SIZE];
+    uint8_t kbd_flags_alt[KBD_FLAG_STACK_SIZE];
+    uint8_t *kbd_flags;  // active stack
 } Terminal;
 
 static Terminal live_term;
@@ -179,10 +354,11 @@ static Terminal replay_term;
 static int cols = DEFAULT_COLS;
 static int rows = DEFAULT_ROWS;
 static uint8_t *dirty = NULL;
+static int dirty_cap = 0;   // rows the dirty[] array can index (<= rows)
 static int dirty_all = 1;
 
 static inline void mark_line_dirty(int r, int max_r) {
-    if (dirty && r >= 0 && r < max_r) {
+    if (dirty && r >= 0 && r < max_r && r < dirty_cap) {
         dirty[r] = 1;
     }
 }
@@ -190,16 +366,23 @@ static inline void mark_line_dirty(int r, int max_r) {
 static int prev_cursor_x = 0;
 static int prev_cursor_y = 0;
 
-// Scrollback Buffer
-static Cell *history[MAX_HIST_LINES];
-static int hist_cols[MAX_HIST_LINES];
+// Scrollback Buffer: static capacity MAX_HIST_CAP, runtime limit hist_max
+// (configurable); lines are allocated on demand up to hist_max.
+static Cell *history[MAX_HIST_CAP];
+static int hist_cols[MAX_HIST_CAP];
+static int hist_max = 8192;
 static int hist_head = 0;
 static int hist_count = 0;
 static int scroll_offset = 0;
 
+// Font shaping & rendering polish
+static hb_font_t *hb_font = NULL;
+static int hinting_mode = 2;          // 0=none, 1=light, 2=full (default)
+static double window_opacity = 1.0;   // _NET_WM_WINDOW_OPACITY (1.0 = opaque)
+
 // Font Metrics & Scaling
-static int font_pt = 12;
-static int default_font_pt = 12;
+static int font_pt = 11;
+static int default_font_pt = 11;
 static char config_font_family[128] = {0};
 static int display_dpi = 96;
 
@@ -219,6 +402,47 @@ static void update_display_dpi(Display *d) {
 static inline int pt_to_px(int pt) {
     int px = (int)((pt * display_dpi) / 72.0 + 0.5);
     return (px < 6) ? 6 : px;
+}
+
+// Size a face exactly the way kitty does (freetype.c set_size_for_face):
+// FT_Set_Char_Size with the point size in 26.6 fixed-point units and the
+// logical DPI. This resolves fractional pixel sizes the same way kitty's
+// cell metrics do.
+static void set_face_font_size(FT_Face face, int pt) {
+    if (!face) return;
+    FT_F26Dot6 h = (FT_F26Dot6)ceil((double)pt * 64.0);
+    FT_UInt dpi = (FT_UInt)display_dpi;
+    if (dpi < 1) dpi = 96;
+    FT_Set_Char_Size(face, 0, h, dpi, dpi);
+}
+
+// Compute cell width and height exactly the way kitty does (freetype.c
+// calc_cell_width / calc_cell_height). The previous code used the 'M' advance
+// and size->metrics.height >> 6, which truncates; kitty takes the max ASCII
+// advance (ceiled) for width and ceil(FT_MulFix(face->height, y_scale)/64) for
+// height, yielding a cell one pixel taller and matching kitty's layout.
+static void compute_cell_metrics(FT_Face face, int *out_w, int *out_h) {
+    int load = FT_LOAD_DEFAULT;
+    if (hinting_mode == 0) load |= FT_LOAD_NO_HINTING;
+    else if (hinting_mode == 1) load |= FT_LOAD_TARGET_LIGHT;
+    else load |= FT_LOAD_TARGET_NORMAL;
+
+    int w = 0;
+    for (int i = 32; i < 128; i++) {
+        FT_UInt gi = FT_Get_Char_Index(face, i);
+        if (!gi) continue;
+        if (FT_Load_Glyph(face, gi, load) != 0) continue;
+        int a = (int)ceilf((float)face->glyph->metrics.horiAdvance / 64.f);
+        if (a > w) w = a;
+    }
+    if (w <= 0) w = (int)ceilf((float)face->size->metrics.max_advance / 64.f);
+    if (w <= 0) w = 8;
+
+    int h = (int)ceil((double)FT_MulFix(face->height, face->size->metrics.y_scale) / 64.0);
+    if (h <= 0) h = 16;
+
+    *out_w = w;
+    *out_h = h;
 }
 static int char_w = 11;
 static int char_h = 24;
@@ -242,6 +466,7 @@ static inline void pty_write(int fd, const void *buf, size_t count) {
 static int in_sync_update = 0;
 static uint64_t sync_update_start_us = 0;
 static int app_cursor_keys = 0;
+static int decarm_mode = 1;  // DECSET 8: auto-repeat (on by default)
 enum MouseMode {
     MOUSE_MODE_OFF          = 0,
     MOUSE_MODE_NORMAL       = 1000,
@@ -256,10 +481,29 @@ static int cursor_style = 6;     // DECSCUSR: 0=default, 1..2=block, 3..4=underl
 static int default_cursor_blink = 0;
 static int cursor_blink_enabled = 0;
 static int cursor_blink_state = 1;
+
+// Cursor trail animation settings (kitty-compatible option names)
+static void cursor_trail_reset(void);
+static int cursor_trail_ms = 1;        // trail triggers for cursors settled this many ms; 0 = off
+static float cursor_trail_decay_fast = 0.1f;  // fastest corner decay (seconds)
+static float cursor_trail_decay_slow = 0.4f;  // slowest corner decay (seconds)
+static int cursor_trail_frame_active = 0;     // set by render_frame for poll pacing
 static uint64_t last_cursor_blink_us = 0;
 
 // Selection & Clipboard
 static int sel_active = 0;
+
+// OSC 133 shell integration: per-line prompt marks (kitty's PromptKind)
+#define PK_NONE             0
+#define PK_OUTPUT_START     1   // OSC 133;C — command output began
+#define PK_PROMPT_START     2   // OSC 133;A — new shell prompt
+#define PK_SECONDARY_PROMPT 3   // OSC 133;A;k=s — continuation prompt (PS2)
+
+static int prompt_supports_click_events = 0;  // shell declared click_events=1/2
+static int prompt_relative_click = 0;         // click_events=2: y relative to prompt start
+static int prompt_special_keys = 0;           // special_key=1: shell binds CSI 1u / CSI 1;1u
+static int shell_integration = 1;             // set up kitty shell integration env at spawn
+static uint64_t last_focus_us = 0;            // focus guard for click-to-move (kitty #4128)
 static int sel_start_c = -1, sel_start_r = -1;
 static int sel_end_c = -1, sel_end_r = -1;
 static char *sel_text = NULL;
@@ -267,6 +511,14 @@ static Time last_click_time = 0;
 static int last_click_c = -1;
 static int last_click_r = -1;
 static int click_count = 0;
+
+enum {
+    CLIPBOARD_FETCH_NONE = 0,
+    CLIPBOARD_FETCH_PASTE = 1,
+    CLIPBOARD_FETCH_QUERY = 2
+};
+static int clipboard_fetch_mode = CLIPBOARD_FETCH_NONE;
+static char osc52_query_where = 'c';
 
 static Atom atom_clipboard = 0;
 static Atom atom_utf8 = 0;
@@ -304,6 +556,9 @@ static KeyBinding keybindings[MAX_KEYBINDINGS];
 static int keybinding_count = 0;
 static unsigned int super_mod_mask = Mod4Mask;
 static unsigned int alt_mod_mask = Mod1Mask;
+static unsigned int hyper_mod_mask = 0;
+static unsigned int meta_mod_mask = 0;
+static int debug_keyboard = 0;
 
 static inline int is_modifier_keysym(KeySym ksym) {
     return IsModifierKey(ksym) || ksym == XK_Scroll_Lock;
@@ -322,6 +577,10 @@ static void detect_modifier_masks(Display *d) {
                 super_mod_mask = (1U << m);
             } else if (ks == XK_Alt_L || ks == XK_Alt_R) {
                 alt_mod_mask = (1U << m);
+            } else if (ks == XK_Hyper_L || ks == XK_Hyper_R) {
+                hyper_mod_mask = (1U << m);
+            } else if (ks == XK_Meta_L || ks == XK_Meta_R) {
+                meta_mod_mask = (1U << m);
             }
         }
     }
@@ -466,8 +725,7 @@ static unsigned int state_to_sym_mods(unsigned int state) {
     return sym_mods;
 }
 
-static int match_keybinding(unsigned int state, KeySym ksym) {
-    unsigned int sym_mods = state_to_sym_mods(CLEAN_MASK(state));
+static int match_keybinding_mods(unsigned int sym_mods, KeySym ksym) {
     for (int i = 0; i < keybinding_count; i++) {
         if (keybindings[i].mods == sym_mods) {
             KeySym bks = keybindings[i].ksym;
@@ -487,6 +745,13 @@ static int match_keybinding(unsigned int state, KeySym ksym) {
         }
     }
     return ACTION_NONE;
+}
+
+// Used by the test suite (which links main.c directly); the main binary goes
+// through match_keybinding_mods via handle_common_key.
+__attribute__((unused))
+static int match_keybinding(unsigned int state, KeySym ksym) {
+    return match_keybinding_mods(state_to_sym_mods(CLEAN_MASK(state)), ksym);
 }
 
 static void parse_keybind_line(const char *val) {
@@ -549,6 +814,8 @@ static void parse_key_list(const char *val, int action) {
 // FreeType & Glyph Cache
 static FT_Library ft_lib;
 static FT_Face ft_face;
+static FT_Face ft_face_bold = NULL;
+static int fc_inited = 0;  // fontconfig stays up for runtime glyph fallback
 
 #define MAX_FALLBACK_FACES 16
 static FT_Face fallback_faces[MAX_FALLBACK_FACES];
@@ -629,10 +896,33 @@ static void destroy_framebuffer(void) {
     }
 }
 
+#ifdef USE_WAYLAND
+// Runtime backend selection (set in main) + the dirty region render_frame
+// hands to the Wayland presenter. Declared ahead of init_framebuffer, the
+// first function that branches on the backend.
+static int use_wayland = 0;
+static int wl_dirty_y0 = 0, wl_dirty_y1 = 0;
+static int wl_dirty_valid = 0;
+#endif
+
 static int init_framebuffer(int w, int h) {
     destroy_framebuffer();
     win_w = w;
     win_h = h;
+
+#ifdef USE_WAYLAND
+    if (use_wayland) {
+        // No X server: pixels[] is a plain heap buffer that wayland_present()
+        // copies into the wl_shm presentation buffer. img stays NULL so
+        // destroy_framebuffer() just frees it.
+        shm_available = 0;
+        img = NULL;
+        pixels = malloc((size_t)win_w * (size_t)win_h * sizeof(uint32_t));
+        if (!pixels) return -1;
+        for (size_t i = 0; i < (size_t)win_w * (size_t)win_h; i++) pixels[i] = COLOR_BG;
+        return 0;
+    }
+#endif
 
     if (XShmQueryExtension(dpy)) {
         memset(&shm_info, 0, sizeof(shm_info));
@@ -846,9 +1136,52 @@ static void clear_glyph_cache(void) {
     }
 }
 
+// Blit an 8-bit-alpha glyph bitmap at (gx, gy), gamma-corrected against the
+// existing pixels, tinted with foreground color fg.
+static void blit_glyph_alpha(const uint8_t *bitmap, int w, int h, int gx, int gy, uint32_t fg) {
+    uint32_t fr = (fg >> 16) & 0xFF;
+    uint32_t fg_val = (fg >> 8) & 0xFF;
+    uint32_t fb = fg & 0xFF;
+    for (int row = 0; row < h; row++) {
+        int py = gy + row;
+        if (py < 0 || py >= win_h) continue;
+        const uint8_t *src_row = &bitmap[(size_t)row * w];
+        uint32_t *dst_row = &pixels[(size_t)py * win_w];
+        for (int col = 0; col < w; col++) {
+            int px = gx + col;
+            if (px < 0 || px >= win_w) continue;
+            uint32_t alpha = src_row[col];
+            if (alpha == 0) continue;
+            if (alpha == 255) {
+                dst_row[px] = fg;
+            } else {
+                uint32_t orig = dst_row[px];
+                uint32_t obr = (orig >> 16) & 0xFF;
+                uint32_t obg = (orig >> 8) & 0xFF;
+                uint32_t obb = orig & 0xFF;
+                uint32_t lin_r = ((uint32_t)srgb_to_linear_lut[fr] * alpha + (uint32_t)srgb_to_linear_lut[obr] * (255 - alpha)) / 255;
+                uint32_t lin_g = ((uint32_t)srgb_to_linear_lut[fg_val] * alpha + (uint32_t)srgb_to_linear_lut[obg] * (255 - alpha)) / 255;
+                uint32_t lin_b = ((uint32_t)srgb_to_linear_lut[fb] * alpha + (uint32_t)srgb_to_linear_lut[obb] * (255 - alpha)) / 255;
+                dst_row[px] = ((uint32_t)linear_to_srgb_lut[lin_r] << 16) | ((uint32_t)linear_to_srgb_lut[lin_g] << 8) | (uint32_t)linear_to_srgb_lut[lin_b];
+            }
+        }
+    }
+}
+
+
+#ifdef USE_WAYLAND
+static void wayland_set_title(const char *title);  // implemented by the Wayland backend
+#endif
+
 static void set_window_title(const char *title) {
+    if (!title) title = "Goatty";
+#ifdef USE_WAYLAND
+    if (use_wayland) {
+        wayland_set_title(title);
+        return;
+    }
+#endif
     if (!dpy || !win) return;
-    if (!title) title = "DWM-Terminal";
 
     XStoreName(dpy, win, title);
     XSetIconName(dpy, win, title);
@@ -864,9 +1197,21 @@ static void set_window_title(const char *title) {
                     (const unsigned char *)title, len);
 }
 
-static CachedGlyph *get_glyph(uint32_t cp) {
+// FreeType load flags honoring the configured hinting mode. Hinted glyphs
+// snap box-drawing lines to the pixel grid, killing the seams between cells.
+static int term_load_flags(void) {
+    int flags = FT_LOAD_RENDER;
+    if (hinting_mode == 0) flags |= FT_LOAD_NO_HINTING;
+    else if (hinting_mode == 1) flags |= FT_LOAD_TARGET_LIGHT;
+    else flags |= FT_LOAD_TARGET_NORMAL;
+    return flags;
+}
+
+static CachedGlyph *get_glyph(uint32_t cp, int bold) {
     if (cp == 0 || cp == ' ' || !ft_face) return NULL;
-    uint32_t hash = (cp ^ (cp >> 16)) * 0x45D9F3B;
+    // Use bold face if available and requested
+    FT_Face primary_face = (bold && ft_face_bold) ? ft_face_bold : ft_face;
+    uint32_t hash = (cp ^ (cp >> 16)) * 0x45D9F3B ^ (bold ? 0x80000000 : 0);
     uint32_t idx = hash % GLYPH_CACHE_SIZE;
 
     for (int i = 0; i < 16; i++) {
@@ -875,8 +1220,8 @@ static CachedGlyph *get_glyph(uint32_t cp) {
             return &glyph_cache[slot];
         }
         if (glyph_cache[slot].codepoint == 0) {
-            FT_UInt g_idx = FT_Get_Char_Index(ft_face, cp);
-            FT_Face target_face = ft_face;
+            FT_UInt g_idx = FT_Get_Char_Index(primary_face, cp);
+            FT_Face target_face = primary_face;
 
             if (g_idx == 0) {
                 for (int f = 0; f < num_fallback_faces; f++) {
@@ -907,7 +1252,7 @@ static CachedGlyph *get_glyph(uint32_t cp) {
                                 FT_Face new_face = NULL;
                                 if (FT_New_Face(ft_lib, (const char *)file, f_idx, &new_face) == 0) {
                                     if (FT_IS_SCALABLE(new_face)) {
-                                        FT_Set_Pixel_Sizes(new_face, 0, pt_to_px(font_pt));
+                                        set_face_font_size(new_face, font_pt);
                                     } else if (new_face->num_fixed_sizes > 0) {
                                         FT_Select_Size(new_face, 0);
                                     }
@@ -928,7 +1273,7 @@ static CachedGlyph *get_glyph(uint32_t cp) {
                 return NULL;
             }
 
-            int load_flags = FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT;
+            int load_flags = term_load_flags();
             if (!FT_IS_SCALABLE(target_face) || target_face->num_fixed_sizes > 0) {
                 load_flags |= FT_LOAD_COLOR;
             }
@@ -1015,11 +1360,14 @@ static void term_init(Terminal *t, int c, int r) {
     t->bottom_margin = r - 1;
     t->primary_grid = calloc(c * r, sizeof(Cell));
     t->alt_grid = calloc(c * r, sizeof(Cell));
-    if (!t->primary_grid || !t->alt_grid) {
+    t->prompt_kind = calloc(r, 1);
+    if (!t->primary_grid || !t->alt_grid || !t->prompt_kind) {
         free(t->primary_grid);
         free(t->alt_grid);
+        free(t->prompt_kind);
         t->primary_grid = NULL;
         t->alt_grid = NULL;
+        t->prompt_kind = NULL;
         t->grid = NULL;
         return;
     }
@@ -1039,6 +1387,60 @@ static void term_init(Terminal *t, int c, int r) {
     t->cur_flags = 0;
     t->state = STATE_NORMAL;
     t->utf8_remain = 0;
+    t->kbd_flags = t->kbd_flags_main;
+}
+
+// --- Kitty keyboard protocol: flag stack state (per screen, like kitty) ---
+
+static uint8_t *kbd_stack(Terminal *t) {
+    return t->kbd_flags ? t->kbd_flags : (uint8_t *)t->kbd_flags_main;
+}
+
+static unsigned int kbd_current_flags(const Terminal *t) {
+    const uint8_t *stack = kbd_stack((Terminal *)t);
+    for (int i = KBD_FLAG_STACK_SIZE - 1; i >= 0; i--) {
+        if (stack[i] & 0x80) return stack[i] & 0x7f;
+    }
+    return 0;
+}
+
+static void kbd_set_flags(Terminal *t, uint32_t val, int mode) {
+    uint8_t *stack = kbd_stack(t);
+    int idx = 0;
+    for (int i = KBD_FLAG_STACK_SIZE - 1; i >= 0; i--) {
+        if (stack[i] & 0x80) { idx = i; break; }
+    }
+    uint8_t q = (uint8_t)(val & KBD_SUPPORTED_FLAGS);
+    if (mode == 1) stack[idx] = q;
+    else if (mode == 2) stack[idx] |= q;
+    else if (mode == 3) stack[idx] = (uint8_t)(stack[idx] & (unsigned)~q);
+    stack[idx] = (uint8_t)(stack[idx] | 0x80);
+}
+
+static void kbd_push_flags(Terminal *t, uint32_t val) {
+    uint8_t *stack = kbd_stack(t);
+    uint8_t q = (uint8_t)(val & KBD_SUPPORTED_FLAGS);
+    int cur = 0;
+    for (int i = KBD_FLAG_STACK_SIZE - 1; i >= 0; i--) {
+        if (stack[i] & 0x80) { cur = i; break; }
+    }
+    if (cur == KBD_FLAG_STACK_SIZE - 1) {
+        memmove(stack, stack + 1, (KBD_FLAG_STACK_SIZE - 1) * sizeof(uint8_t));
+    } else {
+        stack[cur] = (uint8_t)(stack[cur] | 0x80);
+        cur++;
+    }
+    stack[cur] = (uint8_t)(0x80 | q);
+}
+
+static void kbd_pop_flags(Terminal *t, int num) {
+    uint8_t *stack = kbd_stack(t);
+    for (int i = KBD_FLAG_STACK_SIZE - 1; num > 0 && i >= 0; i--) {
+        if (stack[i] & 0x80) {
+            num--;
+            stack[i] = 0;
+        }
+    }
 }
 
 static void term_scroll_up_internal(Terminal *t, int n, int is_live) {
@@ -1060,19 +1462,21 @@ static void term_scroll_up_internal(Terminal *t, int n, int is_live) {
                 hist_cols[hist_head] = t->cols;
             }
             memcpy(history[hist_head], &t->grid[step * t->cols], (size_t)t->cols * sizeof(Cell));
-            hist_head = (hist_head + 1) % MAX_HIST_LINES;
-            if (hist_count < MAX_HIST_LINES) hist_count++;
+            hist_head = (hist_head + 1) % hist_max;
+            if (hist_count < hist_max) hist_count++;
         }
     }
 
     int lines_to_shift = (bot - top + 1) - n;
     if (lines_to_shift > 0) {
         memmove(&t->grid[top * t->cols], &t->grid[(top + n) * t->cols], (size_t)lines_to_shift * t->cols * sizeof(Cell));
+        if (t->prompt_kind) memmove(&t->prompt_kind[top], &t->prompt_kind[top + n], (size_t)lines_to_shift);
     }
     for (int r = bot - n + 1; r <= bot; r++) {
         for (int c = 0; c < t->cols; c++) {
             t->grid[r * t->cols + c] = (Cell){' ', t->cur_fg, t->cur_bg, 0};
         }
+        if (t->prompt_kind) t->prompt_kind[r] = PK_NONE;
         if (is_live) mark_line_dirty(r, t->rows);
     }
     if (is_live) dirty_all = 1;
@@ -1091,11 +1495,13 @@ static void term_scroll_down_internal(Terminal *t, int n, int is_live) {
     int lines_to_shift = (bot - top + 1) - n;
     if (lines_to_shift > 0) {
         memmove(&t->grid[(top + n) * t->cols], &t->grid[top * t->cols], (size_t)lines_to_shift * t->cols * sizeof(Cell));
+        if (t->prompt_kind) memmove(&t->prompt_kind[top + n], &t->prompt_kind[top], (size_t)lines_to_shift);
     }
     for (int r = top; r < top + n; r++) {
         for (int c = 0; c < t->cols; c++) {
             t->grid[r * t->cols + c] = (Cell){' ', t->cur_fg, t->cur_bg, 0};
         }
+        if (t->prompt_kind) t->prompt_kind[r] = PK_NONE;
         if (is_live) mark_line_dirty(r, t->rows);
     }
     if (is_live) dirty_all = 1;
@@ -1103,6 +1509,10 @@ static void term_scroll_down_internal(Terminal *t, int n, int is_live) {
 
 
 static void term_linefeed_internal(Terminal *t, int is_live) {
+    // LF clears the deferred-wrap state (foot terminal.c:term_linefeed, matched
+    // by kitty): a char written right after a full-width line + LF lands in the
+    // margin cell of the new line, not at col 0.
+    t->wrap_pending = 0;
     int top = (t->top_margin >= 0 && t->top_margin < t->rows) ? t->top_margin : 0;
     int bot = (t->bottom_margin > top && t->bottom_margin < t->rows) ? t->bottom_margin : t->rows - 1;
     if (t->cursor_y == bot) {
@@ -1263,42 +1673,65 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
             int c = (p2 > 0) ? p2 - 1 : 0;
             t->cursor_y = (r < t->rows) ? r : t->rows - 1;
             t->cursor_x = (c < t->cols) ? c : t->cols - 1;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'A': {
             int n = (p1 > 0) ? p1 : 1;
             t->cursor_y = (t->cursor_y >= n) ? t->cursor_y - n : 0;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'B': {
             int n = (p1 > 0) ? p1 : 1;
             t->cursor_y = (t->cursor_y + n < t->rows) ? t->cursor_y + n : t->rows - 1;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'C': {
             int n = (p1 > 0) ? p1 : 1;
             t->cursor_x = (t->cursor_x + n < t->cols) ? t->cursor_x + n : t->cols - 1;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'D': {
             int n = (p1 > 0) ? p1 : 1;
             t->cursor_x = (t->cursor_x >= n) ? t->cursor_x - n : 0;
+            t->wrap_pending = 0;
+            if (is_live) mark_line_dirty(t->cursor_y, t->rows);
+            break;
+        }
+        case 'E': {  // CNL: cursor to beginning of the line n lines below
+            int n = (p1 > 0) ? p1 : 1;
+            t->cursor_y = (t->cursor_y + n < t->rows) ? t->cursor_y + n : t->rows - 1;
+            t->cursor_x = 0;
+            t->wrap_pending = 0;
+            if (is_live) mark_line_dirty(t->cursor_y, t->rows);
+            break;
+        }
+        case 'F': {  // CPL: cursor to beginning of the line n lines above
+            int n = (p1 > 0) ? p1 : 1;
+            t->cursor_y = (t->cursor_y >= n) ? t->cursor_y - n : 0;
+            t->cursor_x = 0;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'G': {
             int c = (p1 > 0) ? p1 - 1 : 0;
             t->cursor_x = (c < t->cols) ? c : t->cols - 1;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
         case 'd': {
             int r = (p1 > 0) ? p1 - 1 : 0;
             t->cursor_y = (r < t->rows) ? r : t->rows - 1;
+            t->wrap_pending = 0;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         }
@@ -1327,7 +1760,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                     for (int c = 0; c < t->cols; c++) t->grid[r * t->cols + c] = (Cell){' ', t->cur_fg, t->cur_bg, 0};
                 }
                 if (is_live) {
-                    for (int i = 0; i < MAX_HIST_LINES; i++) {
+                    for (int i = 0; i < hist_max; i++) {
                         if (history[i]) { free(history[i]); history[i] = NULL; }
                         hist_cols[i] = 0;
                     }
@@ -1361,6 +1794,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         if (!t->is_alt_screen) {
                             t->is_alt_screen = 1;
                             t->grid = t->alt_grid;
+                            t->kbd_flags = t->kbd_flags_alt;
                         }
                         for (int j = 0; j < t->cols * t->rows; j++) {
                             t->alt_grid[j] = (Cell){' ', COLOR_FG, COLOR_BG, 0};
@@ -1378,6 +1812,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         if (!t->is_alt_screen) {
                             t->is_alt_screen = 1;
                             t->grid = t->alt_grid;
+                            t->kbd_flags = t->kbd_flags_alt;
                         }
                         if (is_live) {
                             scroll_offset = 0;
@@ -1388,6 +1823,8 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         sync_update_start_us = get_time_us();
                     } else if (p == 1) {
                         app_cursor_keys = 1;
+                    } else if (p == 8) {
+                        decarm_mode = 1;
                     } else if (p == 25) {
                         t->cursor_visible = 1;
                         if (is_live) mark_line_dirty(t->cursor_y, t->rows);
@@ -1414,6 +1851,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         if (t->is_alt_screen) {
                             t->is_alt_screen = 0;
                             t->grid = t->primary_grid;
+                            t->kbd_flags = t->kbd_flags_main;
                         }
                         t->cursor_x = t->saved_cursor_x;
                         t->cursor_y = t->saved_cursor_y;
@@ -1440,6 +1878,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         if (t->is_alt_screen) {
                             t->is_alt_screen = 0;
                             t->grid = t->primary_grid;
+                            t->kbd_flags = t->kbd_flags_main;
                             if (is_live) {
                                 scroll_offset = 0;
                                 dirty_all = 1;
@@ -1449,6 +1888,7 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         if (t->is_alt_screen) {
                             t->is_alt_screen = 0;
                             t->grid = t->primary_grid;
+                            t->kbd_flags = t->kbd_flags_main;
                             if (is_live) {
                                 scroll_offset = 0;
                                 dirty_all = 1;
@@ -1458,6 +1898,8 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         in_sync_update = 0;
                     } else if (p == 1) {
                         app_cursor_keys = 0;
+                    } else if (p == 8) {
+                        decarm_mode = 0;
                     } else if (p == 25) {
                         t->cursor_visible = 0;
                         if (is_live) mark_line_dirty(t->cursor_y, t->rows);
@@ -1475,15 +1917,40 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
         case 's':
             t->saved_cursor_x = t->cursor_x;
             t->saved_cursor_y = t->cursor_y;
+            t->saved_wrap_pending = t->wrap_pending;
             break;
         case 'u':
-            t->cursor_x = t->saved_cursor_x;
-            t->cursor_y = t->saved_cursor_y;
-            if (t->cursor_x >= t->cols) t->cursor_x = t->cols - 1;
-            if (t->cursor_y >= t->rows) t->cursor_y = t->rows - 1;
-            if (t->cursor_x < 0) t->cursor_x = 0;
-            if (t->cursor_y < 0) t->cursor_y = 0;
-            if (is_live) mark_line_dirty(t->cursor_y, t->rows);
+            // Kitty keyboard protocol: CSI > flags u (push), CSI < n u (pop),
+            // CSI ? u (query), CSI = flags ; mode u (set). Bare CSI u restores
+            // the cursor as before.
+            if (t->csi_private == '?') {
+                if (!t->csi_has_param && is_live && pty_master >= 0) {
+                    char resp[24];
+                    int rlen = snprintf(resp, sizeof(resp), "\x1b[?%uu", kbd_current_flags(t));
+                    if (rlen > 0) pty_write(pty_master, resp, (size_t)rlen);
+                }
+            } else if (t->csi_private == '>') {
+                uint32_t val = t->csi_has_param ? (uint32_t)t->csi_params[0] : 0;
+                kbd_push_flags(t, val);
+            } else if (t->csi_private == '<') {
+                int n = t->csi_has_param ? t->csi_params[0] : 1;
+                if (n < 1) n = 1;
+                kbd_pop_flags(t, n);
+            } else if (t->csi_private == '=') {
+                uint32_t val = t->csi_has_param ? (uint32_t)t->csi_params[0] : 0;
+                int mode = (t->csi_nparams >= 1) ? t->csi_params[1] : 1;
+                if (mode < 1 || mode > 3) mode = 1;
+                kbd_set_flags(t, val, mode);
+            } else if (!t->csi_has_param && !t->csi_private) {
+                t->cursor_x = t->saved_cursor_x;
+                t->cursor_y = t->saved_cursor_y;
+                t->wrap_pending = t->saved_wrap_pending;
+                if (t->cursor_x >= t->cols) { t->cursor_x = t->cols - 1; t->wrap_pending = 0; }
+                if (t->cursor_y >= t->rows) t->cursor_y = t->rows - 1;
+                if (t->cursor_x < 0) t->cursor_x = 0;
+                if (t->cursor_y < 0) t->cursor_y = 0;
+                if (is_live) mark_line_dirty(t->cursor_y, t->rows);
+            }
             break;
         case 'n': {
             if (is_live && pty_master >= 0 && !t->csi_private) {
@@ -1547,19 +2014,90 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
     }
 }
 
+// --- Locale-independent character widths ---
+// wcwidth() depends on the C library locale: a terminal launched from a
+// minimal session (no LANG/LC_ALL) gets the C locale, and double-width Hanzi
+// collapse into one cell with overlapping glyphs. These tables cover the
+// ranges that matter in practice; everything else falls through to wcwidth().
+
+typedef struct { uint32_t lo, hi, width; } CharWidthRange;
+
+static const CharWidthRange wide_width_ranges[] = {
+    {0x1100, 0x115F, 2},    // Hangul Jamo initial consonants
+    {0x2329, 0x232A, 2},    // angle brackets
+    {0x2E80, 0x303E, 2},    // CJK radicals, Kangxi, CJK symbols & punctuation
+    {0x3041, 0x4DBF, 2},    // Hiragana, Katakana, Bopomofo, CJK Extension A
+    {0x4E00, 0x9FFF, 2},    // CJK Unified Ideographs
+    {0xA960, 0xA97C, 2},    // Hangul Jamo Extended-A
+    {0xAC00, 0xD7A3, 2},    // Hangul syllables
+    {0xF900, 0xFAFF, 2},    // CJK Compatibility Ideographs
+    {0xFE10, 0xFE19, 2},    // Vertical forms
+    {0xFE30, 0xFE52, 2},    // CJK Compatibility Forms
+    {0xFE54, 0xFE66, 2},
+    {0xFE68, 0xFE6B, 2},
+    {0xFF00, 0xFF60, 2},    // Fullwidth forms
+    {0xFFE0, 0xFFE6, 2},    // Fullwidth signs
+    {0x1F200, 0x1F24F, 2},  // Enclosed Ideographic Supplement
+    {0x1F300, 0x1F64F, 2},  // Emoji
+    {0x1F680, 0x1F6FF, 2},
+    {0x1F900, 0x1F9FF, 2},
+    {0x1FA70, 0x1FAFF, 2},
+    {0x20000, 0x2FFFF, 2},  // CJK Extension B and beyond
+    {0x30000, 0x3134F, 2},  // CJK Extension G and beyond
+};
+
+static const CharWidthRange zero_width_ranges[] = {
+    {0x0300, 0x036F, 0},    // Combining Diacritical Marks
+    {0x0483, 0x0489, 0},
+    {0x0591, 0x05BD, 0},    // Hebrew points
+    {0x0610, 0x061A, 0},    // Arabic marks
+    {0x064B, 0x065F, 0},
+    {0x0670, 0x0670, 0},
+    {0x06D6, 0x06DC, 0},
+    {0x0E31, 0x0E31, 0},    // Thai marks
+    {0x0E34, 0x0E3A, 0},
+    {0x0E47, 0x0E4E, 0},
+    {0x1AB0, 0x1AFF, 0},    // Combining Diacritical Marks Extended
+    {0x1DC0, 0x1DFF, 0},    // Combining Diacritical Marks Supplement
+    {0x200B, 0x200F, 0},    // ZWSP, ZWNJ, ZWJ, LRM, RLM
+    {0x202A, 0x202E, 0},    // Directional formats
+    {0x2060, 0x2064, 0},    // Invisible operators
+    {0x206A, 0x206F, 0},
+    {0xFE00, 0xFE0F, 0},    // Variation Selectors
+    {0xFE20, 0xFE2F, 0},    // Combining Half Marks
+    {0x1F3FB, 0x1F3FF, 0},  // Emoji modifiers (skin tones)
+    {0xE0100, 0xE01EF, 0},  // Variation Selectors Supplement
+};
+
+static int term_char_width(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(wide_width_ranges) / sizeof(wide_width_ranges[0]); i++) {
+        if (cp >= wide_width_ranges[i].lo && cp <= wide_width_ranges[i].hi) return 2;
+    }
+    for (size_t i = 0; i < sizeof(zero_width_ranges) / sizeof(zero_width_ranges[0]); i++) {
+        if (cp >= zero_width_ranges[i].lo && cp <= zero_width_ranges[i].hi) return 0;
+    }
+    int w = wcwidth((wchar_t)cp);
+    if (w >= 0) return w;
+    if (cp >= 0x1F300 && cp <= 0x1FAFF) return 2;  // emoji fallback
+    return 1;
+}
+
 static void term_put_codepoint_internal(Terminal *t, uint32_t cp, int is_live) {
     switch (cp) {
         case '\r':
             t->cursor_x = 0;
+            t->wrap_pending = 0;
             break;
         case '\n':
             term_linefeed_internal(t, is_live);
             break;
         case '\b':
+            t->wrap_pending = 0;
             if (t->cursor_x > 0) t->cursor_x--;
             if (is_live) mark_line_dirty(t->cursor_y, t->rows);
             break;
         case '\t':
+            t->wrap_pending = 0;
             t->cursor_x = (t->cursor_x + 8) & ~7;
             if (t->cursor_x >= t->cols) {
                 t->cursor_x = 0;
@@ -1568,12 +2106,16 @@ static void term_put_codepoint_internal(Terminal *t, uint32_t cp, int is_live) {
             break;
         default:
             if (cp >= 32) {
-                int w = wcwidth((wchar_t)cp);
-                if (w < 0) {
-                    if (cp >= 0x1F300 && cp <= 0x1FAFF) w = 2;
-                    else w = 1;
-                }
+                int w = term_char_width(cp);
                 if (w == 0) return;
+
+                // Deferred auto-wrap: if the previous printable char filled the
+                // line, wrap to col 0 of the next line first (exactly one LF).
+                if (t->wrap_pending) {
+                    t->wrap_pending = 0;
+                    t->cursor_x = 0;
+                    term_linefeed_internal(t, is_live);
+                }
 
                 if (w == 2) {
                     if (t->cursor_x + 1 >= t->cols) {
@@ -1589,6 +2131,10 @@ static void term_put_codepoint_internal(Terminal *t, uint32_t cp, int is_live) {
                     }
                     if (is_live) mark_line_dirty(t->cursor_y, t->rows);
                     t->cursor_x += 2;
+                    if (t->cursor_x >= t->cols) {
+                        t->wrap_pending = 1;
+                        t->cursor_x = t->cols - 1;
+                    }
                 } else {
                     if (t->cursor_x >= t->cols) {
                         t->cursor_x = 0;
@@ -1605,6 +2151,10 @@ static void term_put_codepoint_internal(Terminal *t, uint32_t cp, int is_live) {
                     t->grid[t->cursor_y * t->cols + t->cursor_x] = (Cell){cp, t->cur_fg, t->cur_bg, t->cur_flags};
                     if (is_live) mark_line_dirty(t->cursor_y, t->rows);
                     t->cursor_x++;
+                    if (t->cursor_x >= t->cols) {
+                        t->wrap_pending = 1;
+                        t->cursor_x = t->cols - 1;
+                    }
                 }
             }
             break;
@@ -1641,6 +2191,112 @@ static int b64_decode(const char *in, size_t in_len, char *out, size_t out_max) 
     }
     out[out_len] = '\0';
     return out_len;
+}
+
+// OSC 133 shell integration prompt marks (port of kitty's shell_prompt_marking).
+// buf points just past "133;". 'A' marks a prompt start (with optional tokens:
+// k=s secondary prompt, click_events=1/2, special_key=1); 'C' marks command
+// output. 'B' and 'D' carry no line state, matching kitty.
+static void shell_prompt_marking(Terminal *t, const char *buf) {
+    if (t->is_alt_screen) return;
+    int y = t->cursor_y;
+    if (y < 0 || y >= t->rows || !t->prompt_kind) return;
+    char ch = buf[0];
+    if (ch == 'A') {
+        uint8_t pk = PK_PROMPT_START;
+        // Prompt settings reset at every prompt (kitty does the same)
+        prompt_supports_click_events = 0;
+        prompt_relative_click = 0;
+        prompt_special_keys = 0;
+        const char *p = buf + 1;
+        while (*p) {
+            const char *semi = strchr(p, ';');
+            size_t len = semi ? (size_t)(semi - p) : strlen(p);
+            if (len == 3 && strncmp(p, "k=s", 3) == 0) pk = PK_SECONDARY_PROMPT;
+            else if (len == 14 && strncmp(p, "click_events=1", 14) == 0) {
+                prompt_supports_click_events = 1;
+            } else if (len == 14 && strncmp(p, "click_events=2", 14) == 0) {
+                prompt_supports_click_events = 1;
+                prompt_relative_click = 1;
+            } else if (len == 13 && strncmp(p, "special_key=1", 13) == 0) {
+                prompt_special_keys = 1;
+            }
+            // redraws=0 and friends: ignored
+            if (!semi) break;
+            p = semi + 1;
+        }
+        t->prompt_kind[y] = pk;
+    } else if (ch == 'C') {
+        t->prompt_kind[y] = PK_OUTPUT_START;
+    }
+}
+
+#define OSC_BUF_MAX (4 * 1024 * 1024)
+
+static int b64_encode(const char *in, size_t in_len, char *out, size_t out_max) {
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < in_len; i += 3) {
+        uint32_t v = ((uint32_t)(unsigned char)in[i]) << 16;
+        if (i + 1 < in_len) v |= ((uint32_t)(unsigned char)in[i + 1]) << 8;
+        if (i + 2 < in_len) v |= (uint32_t)(unsigned char)in[i + 2];
+        if (o + 4 >= out_max) break;
+        out[o++] = table[(v >> 18) & 0x3F];
+        out[o++] = table[(v >> 12) & 0x3F];
+        out[o++] = (i + 1 < in_len) ? table[(v >> 6) & 0x3F] : '=';
+        out[o++] = (i + 2 < in_len) ? table[v & 0x3F] : '=';
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
+// OSC 52 clipboard access: OSC 52 ; where ; base64-data ST
+// where: 'p' = PRIMARY, 'c'/'s' = CLIPBOARD, absent = both (legacy form).
+// where == "?" is a query: the terminal replies with
+// OSC 52 ; where ; base64-data ST carrying the current selection contents.
+static void handle_osc52(const char *buf, int is_live) {
+    const char *p = buf + 3;  // skip "52;"
+    const char *semi = strchr(p, ';');
+    const char *where = NULL;
+    const char *data;
+    if (semi) { where = p; data = semi + 1; }
+    else { data = p; }
+
+    int to_clipboard = 1, to_primary = 0;
+    if (where) {
+        if (*where == 'p') { to_clipboard = 0; to_primary = 1; }
+        // 'c', 's' and anything else: clipboard
+    } else {
+        to_primary = 1;  // legacy form without a where field: set both
+    }
+
+    // Query
+    if (data[0] == '?' && data[1] == '\0') {
+        if (!is_live || !dpy || !win || pty_master < 0) return;
+        clipboard_fetch_mode = CLIPBOARD_FETCH_QUERY;
+        osc52_query_where = to_primary ? 'p' : 'c';
+        XConvertSelection(dpy, to_primary ? XA_PRIMARY : atom_clipboard,
+                          atom_utf8, atom_sel_data, win, CurrentTime);
+        return;
+    }
+
+    // Write: decode base64 and own the selections
+    size_t data_len = strlen(data);
+    if (data_len == 0) return;
+    size_t dlen = data_len * 3 / 4 + 2;
+    char *text = malloc(dlen);
+    if (!text) return;
+    int tn = b64_decode(data, data_len, text, dlen);
+    free(text);
+    if (tn <= 0) return;
+    free(sel_text);
+    sel_text = malloc((size_t)tn + 1);
+    if (!sel_text) return;
+    tn = b64_decode(data, data_len, sel_text, (size_t)tn + 1);
+    if (tn <= 0) { free(sel_text); sel_text = NULL; return; }
+    if (!dpy || !win) return;
+    if (to_clipboard) XSetSelectionOwner(dpy, atom_clipboard, win, CurrentTime);
+    if (to_primary) XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
 }
 
 static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
@@ -1698,6 +2354,7 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
                 t->state = STATE_NORMAL;
             } else if (c == 'E') {
                 t->cursor_x = 0;
+                t->wrap_pending = 0;
                 term_linefeed_internal(t, is_live);
                 t->state = STATE_NORMAL;
             } else if (c == 'D') {
@@ -1706,11 +2363,13 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
             } else if (c == '7') {
                 t->saved_cursor_x = t->cursor_x;
                 t->saved_cursor_y = t->cursor_y;
+                t->saved_wrap_pending = t->wrap_pending;
                 t->state = STATE_NORMAL;
             } else if (c == '8') {
                 t->cursor_x = t->saved_cursor_x;
                 t->cursor_y = t->saved_cursor_y;
-                if (t->cursor_x >= t->cols) t->cursor_x = t->cols - 1;
+                t->wrap_pending = t->saved_wrap_pending;
+                if (t->cursor_x >= t->cols) { t->cursor_x = t->cols - 1; t->wrap_pending = 0; }
                 if (t->cursor_y >= t->rows) t->cursor_y = t->rows - 1;
                 if (t->cursor_x < 0) t->cursor_x = 0;
                 if (t->cursor_y < 0) t->cursor_y = 0;
@@ -1722,10 +2381,22 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
             break;
 
         case STATE_CSI:
+            if (c == 0x18 || c == 0x1A) {  // CAN/SUB cancel the sequence
+                t->state = STATE_NORMAL;
+                break;
+            }
+            if (c == 0x1B) {  // ESC resyncs
+                t->state = STATE_ESC;
+                break;
+            }
             if (c == '?' || c == '>' || c == '<' || c == '=') {
                 t->csi_private = c;
             } else if (c >= '0' && c <= '9') {
-                t->csi_params[t->csi_nparams] = t->csi_params[t->csi_nparams] * 10 + (c - '0');
+                // Clamp the accumulation: huge params ("ESC[99999999999H")
+                // would otherwise overflow int (UB). Values above ~1M are
+                // all "very large" for our purposes (coords, counts).
+                int v = t->csi_params[t->csi_nparams];
+                if (v < 1000000) t->csi_params[t->csi_nparams] = v * 10 + (c - '0');
                 t->csi_has_param = 1;
             } else if (c == ';') {
                 if (t->csi_nparams < MAX_CSI_PARAMS - 1) t->csi_nparams++;
@@ -1737,37 +2408,50 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
             break;
 
         case STATE_OSC:
+            if (c == 0x18 || c == 0x1A) {  // CAN/SUB cancel
+                t->osc_len = 0;
+                t->state = STATE_NORMAL;
+                break;
+            }
             if (c == 0x07 || c == 0x1B || c == 0x9C) {
-                t->osc_buf[t->osc_len] = '\0';
+                if (t->osc_buf) t->osc_buf[t->osc_len] = '\0';
+                const char *osc = t->osc_buf ? t->osc_buf : "";
                 if (is_live) {
-                    if ((t->osc_buf[0] == '0' || t->osc_buf[0] == '2') && t->osc_buf[1] == ';') {
+                    if ((osc[0] == '0' || osc[0] == '2') && osc[1] == ';') {
                         if (dpy && win) {
-                            set_window_title(&t->osc_buf[2]);
+                            set_window_title(&osc[2]);
                             XFlush(dpy);
                         }
-                    } else if (strncmp(t->osc_buf, "52;", 3) == 0) {
-                        const char *p = strchr(t->osc_buf + 3, ';');
-                        if (p) {
-                            p++;
-                            char decoded[4096];
-                            int n = b64_decode(p, strlen(p), decoded, sizeof(decoded));
-                            if (n > 0) {
-                                free(sel_text);
-                                sel_text = strdup(decoded);
-                                XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
-                                XSetSelectionOwner(dpy, atom_clipboard, win, CurrentTime);
-                            }
-                        }
+                    } else if (strncmp(osc, "52;", 3) == 0) {
+                        handle_osc52(osc, is_live);
+                    } else if (strncmp(osc, "133;", 4) == 0) {
+                        shell_prompt_marking(t, osc + 4);
                     }
                 }
                 t->state = (c == 0x1B) ? STATE_ESC : STATE_NORMAL;
-            } else if (t->osc_len < sizeof(t->osc_buf) - 1) {
+            } else {
+                if (!t->osc_buf || t->osc_len + 1 >= t->osc_cap) {
+                    if (t->osc_cap < OSC_BUF_MAX) {
+                        size_t newcap = t->osc_cap ? t->osc_cap * 2 : 1024;
+                        if (newcap > OSC_BUF_MAX) newcap = OSC_BUF_MAX;
+                        char *nb = realloc(t->osc_buf, newcap);
+                        if (!nb) { t->osc_len = 0; break; }
+                        t->osc_buf = nb;
+                        t->osc_cap = newcap;
+                    } else {
+                        // at capacity: drop the partial sequence and resync
+                        t->osc_len = 0;
+                        break;
+                    }
+                }
                 t->osc_buf[t->osc_len++] = c;
             }
             break;
 
         case STATE_APC:
-            if (c == 0x07 || c == 0x9C) {
+            if (c == 0x18 || c == 0x1A) {
+                t->state = STATE_NORMAL;
+            } else if (c == 0x07 || c == 0x9C) {
                 t->state = STATE_NORMAL;
             } else if (c == 0x1B) {
                 t->state = STATE_ESC;
@@ -1775,6 +2459,14 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
             break;
 
         case STATE_CHARSET:
+            if (c == 0x18 || c == 0x1A) {
+                t->state = STATE_NORMAL;
+                break;
+            }
+            if (c == 0x1B) {
+                t->state = STATE_ESC;
+                break;
+            }
             t->state = STATE_NORMAL;
             break;
     }
@@ -1789,18 +2481,22 @@ static Cell get_cell(int r, int c) {
     }
 
     if (live_term.is_alt_screen || scroll_offset == 0) {
+        if (r < 0 || r >= rows || c < 0 || c >= cols)
+            return (Cell){' ', COLOR_FG, COLOR_BG, 0};
         return live_term.grid[r * cols + c];
     }
     int from_bottom = (rows - 1 - r) + scroll_offset;
     if (from_bottom < rows) {
         int active_r = rows - 1 - from_bottom;
+        if (active_r < 0 || active_r >= rows || c < 0 || c >= cols)
+            return (Cell){' ', COLOR_FG, COLOR_BG, 0};
         return live_term.grid[active_r * cols + c];
     }
     int hist_steps = from_bottom - rows;
     if (hist_steps >= hist_count) {
         return (Cell){' ', COLOR_FG, COLOR_BG, 0};
     }
-    int hist_idx = (hist_head - 1 - hist_steps + MAX_HIST_LINES * 4) % MAX_HIST_LINES;
+    int hist_idx = (hist_head - 1 - hist_steps + hist_max * 4) % hist_max;
     if (!history[hist_idx] || c >= hist_cols[hist_idx]) {
         return (Cell){' ', COLOR_FG, COLOR_BG, 0};
     }
@@ -1818,6 +2514,8 @@ static void term_reset(Terminal *t) {
     t->cursor_y = 0;
     t->saved_cursor_x = 0;
     t->saved_cursor_y = 0;
+    t->wrap_pending = 0;
+    t->saved_wrap_pending = 0;
     t->top_margin = 0;
     t->bottom_margin = t->rows - 1;
     t->cursor_visible = 1;
@@ -1830,8 +2528,12 @@ static void term_reset(Terminal *t) {
     t->csi_private = 0;
     memset(t->csi_params, 0, sizeof(t->csi_params));
     t->osc_len = 0;
+    if (t->prompt_kind) memset(t->prompt_kind, 0, (size_t)t->rows);
     t->utf8_cp = 0;
     t->utf8_remain = 0;
+    memset(t->kbd_flags_main, 0, sizeof(t->kbd_flags_main));
+    memset(t->kbd_flags_alt, 0, sizeof(t->kbd_flags_alt));
+    t->kbd_flags = t->kbd_flags_main;
 }
 
 static void scrub_to_chunk(int target_chunk) {
@@ -1950,6 +2652,14 @@ static int sel_text_grow(char **buf, size_t *cap, size_t needed) {
     return 1;
 }
 
+// Forward declarations for the Wayland backend (defined in the USE_WAYLAND
+// section below; only referenced from guarded call sites).
+static void wayland_copy_selection(void);
+#ifdef USE_WAYLAND
+static void wayland_copy_primary(void);
+static void wayland_paste_clipboard(void);
+#endif
+
 static void copy_selection_text(void) {
     if (sel_start_r < 0 || sel_end_r < 0) return;
 
@@ -2004,6 +2714,14 @@ static void copy_selection_text(void) {
         XSetSelectionOwner(dpy, XA_PRIMARY, win, CurrentTime);
         XSetSelectionOwner(dpy, atom_clipboard, win, CurrentTime);
     }
+#ifdef USE_WAYLAND
+    // On Wayland there are no X selections: push the text into the
+    // wl_data_device clipboard and the primary selection instead.
+    if (use_wayland) {
+        wayland_copy_selection();
+        wayland_copy_primary();
+    }
+#endif
 }
 
 static void select_word_at(int r, int c) {
@@ -2061,7 +2779,12 @@ static void reflow_terminal(void) {
 
     for (int r = 0; r < new_rows; r++) {
         for (int c = 0; c < new_cols; c++) {
-            if (r < rows && c < cols) {
+            // All-or-nothing: if any source grid is missing (defensive; the
+            // real init always allocates all four), blank the whole region
+            // instead of reading a NULL grid.
+            if (r < rows && c < cols &&
+                live_term.primary_grid && live_term.alt_grid &&
+                replay_term.primary_grid && replay_term.alt_grid) {
                 new_live_pri[r * new_cols + c] = live_term.primary_grid[r * cols + c];
                 new_live_alt[r * new_cols + c] = live_term.alt_grid[r * cols + c];
                 new_rep_pri[r * new_cols + c] = replay_term.primary_grid[r * cols + c];
@@ -2076,8 +2799,12 @@ static void reflow_terminal(void) {
     }
     free(live_term.primary_grid);
     free(live_term.alt_grid);
+    free(live_term.prompt_kind);
+    live_term.prompt_kind = NULL;
     free(replay_term.primary_grid);
     free(replay_term.alt_grid);
+    free(replay_term.prompt_kind);
+    replay_term.prompt_kind = NULL;
 
     live_term.primary_grid = new_live_pri;
     live_term.alt_grid = new_live_alt;
@@ -2098,22 +2825,39 @@ static void reflow_terminal(void) {
     replay_term.top_margin = 0;
     replay_term.bottom_margin = new_rows - 1;
 
+    // Reallocate prompt marks for the new row count
+    live_term.prompt_kind = calloc(new_rows, 1);
+    replay_term.prompt_kind = calloc(new_rows, 1);
+    // prompt_kind may be NULL if calloc failed; shell_prompt_marking and the
+    // render path must tolerate that (they guard on NULL).
+
     uint8_t *new_dirty = realloc(dirty, rows * sizeof(uint8_t));
     if (new_dirty) {
         dirty = new_dirty;
+        dirty_cap = rows;
         memset(dirty, 1, rows * sizeof(uint8_t));
     }
+    // If the realloc failed, dirty stays at its old (smaller) size; every
+    // dirty[] access is guarded by dirty_cap, so rows past the old array
+    // are simply treated as always-dirty.
     dirty_all = 1;
 
     if (live_term.cursor_x >= cols) live_term.cursor_x = cols - 1;
     if (live_term.cursor_y >= rows) live_term.cursor_y = rows - 1;
     if (live_term.cursor_x < 0) live_term.cursor_x = 0;
     if (live_term.cursor_y < 0) live_term.cursor_y = 0;
+    live_term.wrap_pending = 0;  // stale against the new geometry
 
     if (replay_term.cursor_x >= cols) replay_term.cursor_x = cols - 1;
     if (replay_term.cursor_y >= rows) replay_term.cursor_y = rows - 1;
     if (replay_term.cursor_x < 0) replay_term.cursor_x = 0;
     if (replay_term.cursor_y < 0) replay_term.cursor_y = 0;
+    replay_term.wrap_pending = 0;
+
+    // Prompt marks do not survive reflow reliably; clear them (click-to-move
+    // resumes on the next prompt)
+    if (live_term.prompt_kind) memset(live_term.prompt_kind, 0, (size_t)rows);
+    if (replay_term.prompt_kind) memset(replay_term.prompt_kind, 0, (size_t)rows);
 
     struct winsize ws = {
         .ws_row = (unsigned short)rows,
@@ -2139,40 +2883,453 @@ static void update_wm_normal_hints(void) {
     XFree(hints);
 }
 
+static void clear_shaped_cache(void);
+
 static void set_font_size(int new_pt) {
+    cursor_trail_reset();  // pixel geometry is about to change
     if (new_pt < 6) new_pt = 6;
     if (new_pt > 72) new_pt = 72;
     if (new_pt == font_pt) return;
     font_pt = new_pt;
 
-    int px = pt_to_px(font_pt);
-    FT_Set_Pixel_Sizes(ft_face, 0, px);
+    set_face_font_size(ft_face, font_pt);
     for (int i = 0; i < num_fallback_faces; i++) {
         if (FT_IS_SCALABLE(fallback_faces[i])) {
-            FT_Set_Pixel_Sizes(fallback_faces[i], 0, px);
+            set_face_font_size(fallback_faces[i], font_pt);
         } else if (fallback_faces[i]->num_fixed_sizes > 0) {
             FT_Select_Size(fallback_faces[i], 0);
         }
     }
     clear_glyph_cache();
+    clear_shaped_cache();
 
-    FT_Load_Char(ft_face, 'M', FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT);
-    char_w = ft_face->glyph->advance.x >> 6;
-    char_h = ft_face->size->metrics.height >> 6;
+    FT_Load_Char(ft_face, 'M', term_load_flags());
+    compute_cell_metrics(ft_face, &char_w, &char_h);
     ascender_px = ft_face->size->metrics.ascender >> 6;
-    if (char_w <= 0) char_w = 8;
-    if (char_h <= 0) char_h = 16;
 
     reflow_terminal();
     update_wm_normal_hints();
 }
 
 static void resize_terminal(int new_w, int new_h) {
+    cursor_trail_reset();  // pixel geometry is about to change
     if (new_w <= 0 || new_h <= 0) return;
     if (new_w == win_w && new_h == win_h) return;
 
     if (init_framebuffer(new_w, new_h) != 0) return;
     reflow_terminal();
+}
+
+// --- HarfBuzz shaped glyph cache (ligature glyphs, keyed by glyph index) ---
+#define SHAPED_GLYPH_CACHE 2048
+typedef struct {
+    uint32_t gid;
+    int width, height, left, top;
+    uint8_t *bitmap;
+} ShapedGlyph;
+static ShapedGlyph shaped_cache[SHAPED_GLYPH_CACHE];
+
+static void clear_shaped_cache(void) {
+    for (int i = 0; i < SHAPED_GLYPH_CACHE; i++) {
+        if (shaped_cache[i].bitmap) {
+            free(shaped_cache[i].bitmap);
+            shaped_cache[i].bitmap = NULL;
+        }
+        shaped_cache[i].gid = 0;
+    }
+}
+
+static ShapedGlyph *get_shaped_glyph(uint32_t gid) {
+    if (!ft_face || gid == 0) return NULL;
+    uint32_t hash = (gid ^ (gid >> 16)) * 0x45D9F3B;
+    uint32_t idx = hash % SHAPED_GLYPH_CACHE;
+    for (int i = 0; i < 16; i++) {
+        uint32_t slot = (idx + i) % SHAPED_GLYPH_CACHE;
+        if (shaped_cache[slot].gid == gid) return &shaped_cache[slot];
+        if (shaped_cache[slot].gid == 0) {
+            if (FT_Load_Glyph(ft_face, (FT_UInt)gid, term_load_flags()) != 0) return NULL;
+            FT_GlyphSlot g = ft_face->glyph;
+            if (g->bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) return NULL;
+            shaped_cache[slot].gid = gid;
+            shaped_cache[slot].width = g->bitmap.width;
+            shaped_cache[slot].height = g->bitmap.rows;
+            shaped_cache[slot].left = g->bitmap_left;
+            shaped_cache[slot].top = g->bitmap_top;
+            size_t sz = (size_t)g->bitmap.width * g->bitmap.rows;
+            shaped_cache[slot].bitmap = NULL;
+            if (sz > 0) {
+                shaped_cache[slot].bitmap = malloc(sz);
+                if (!shaped_cache[slot].bitmap) return NULL;
+                memcpy(shaped_cache[slot].bitmap, g->bitmap.buffer, sz);
+            }
+            return &shaped_cache[slot];
+        }
+    }
+    return NULL;
+}
+
+// Map shaped glyph clusters to cell ranges: glyph gi covers cells
+// [out_start[gi], out_end[gi]) of a run of run_len cells. The out_* arrays
+// must hold glen entries each. Returns the number of mapped glyphs.
+static int term_ligature_ranges(const hb_glyph_info_t *ginfo, unsigned glen,
+                                unsigned run_len, int *out_gid, int *out_start, int *out_end) {
+    int count = 0;
+    // Clusters are non-decreasing, so one forward scan finds each glyph's end
+    unsigned j = 0;
+    for (unsigned gi = 0; gi < glen; gi++) {
+        unsigned start = ginfo[gi].cluster;
+        if (j < gi + 1) j = gi + 1;
+        unsigned end = run_len;
+        while (j < glen && ginfo[j].cluster <= start) j++;
+        if (j < glen) end = ginfo[j].cluster;
+        if (start >= run_len) continue;
+        if (end <= start) end = start + 1;
+        if (end > run_len) end = run_len;
+        out_gid[count] = (int)ginfo[gi].codepoint;
+        out_start[count] = (int)start;
+        out_end[count] = (int)end;
+        count++;
+    }
+    return count;
+}
+
+// A cell can participate in a shaped run: printable, narrow, unselected, and
+// present in the primary face (other code points fall back to per-cell
+// rendering, e.g. CJK via font fallback).
+static int shapable_cell(int r, int c, Cell *out) {
+    *out = get_cell(r, c);
+    if (out->flags & (FLAG_WIDE | FLAG_WIDE_DUMMY)) return 0;
+    if (out->codepoint < 32) return 0;
+    if (is_selected(r, c)) return 0;  // selection overrides colors; render per-cell
+    if (!ft_face || FT_Get_Char_Index(ft_face, out->codepoint) == 0) return 0;
+    return 1;
+}
+
+static uint32_t cell_eff_fg(const Cell *cell) {
+    return (cell->flags & FLAG_INVERSE) ? cell->bg : cell->fg;
+}
+
+static uint32_t cell_eff_bg(const Cell *cell) {
+    return (cell->flags & FLAG_INVERSE) ? cell->fg : cell->bg;
+}
+
+// --- Cursor trail animation (ported from kitty/kitty/cursor_trail.c) ---
+// When the cursor jumps, a quad of afterimage corners chases the new cursor
+// rect with exponential ease-out. Each corner moves toward its target corner
+// at a speed proportional to its distance, with per-corner decay interpolated
+// by how aligned the corner is with the cursor's movement direction (corners
+// closer to the cursor center move faster).
+
+typedef struct {
+    int prev_edge_valid;
+    int last_x0, last_y0, last_x1, last_y1; // last-seen cursor rect (the target)
+    float cx[4], cy[4];                      // trailing corners: 0=TR 1=BR 2=BL 3=TL
+    int active;                              // trail currently animating
+    int has_pending;                         // move awaiting the settle threshold
+    int pend_x0, pend_y0, pend_x1, pend_y1;
+    uint64_t pend_since_us;
+    float opacity;                           // 0..1 trail visibility
+    uint64_t updated_at_us;
+    int needs_render;                        // draw the quad this frame
+    int prev_needs_render;                   // drew the quad last frame (kitty
+                                             // renders one extra frame after
+                                             // settling so the final quad is
+                                             // overwritten, not popped)
+} CursorTrail;
+
+static CursorTrail cursor_trail_state;
+// Rows whose pixels[] may still hold a quad from the last drawn trail frame.
+// When the trail stops, those rows must be re-rendered or the quad is a ghost.
+static int trail_ghost_r0 = -1, trail_ghost_r1 = -1;
+
+static void trail_clear_ghosts(void) {
+    if (trail_ghost_r0 >= 0 && dirty) {
+        for (int rr = trail_ghost_r0; rr <= trail_ghost_r1 && rr < rows; rr++) {
+            if (rr >= 0 && rr < dirty_cap) dirty[rr] = 1;
+        }
+    }
+    trail_ghost_r0 = trail_ghost_r1 = -1;
+}
+
+static void cursor_trail_reset(void) {
+    trail_clear_ghosts();
+    memset(&cursor_trail_state, 0, sizeof(cursor_trail_state));
+}
+
+// Gamma-correct alpha blend of one pixel (matches blit_glyph_alpha's math)
+static uint32_t trail_blend_pixel(uint32_t fg, uint32_t dst, float alpha) {
+    uint32_t a = (uint32_t)(alpha * 255.0f);
+    if (a >= 255) return fg;
+    if (a == 0) return dst;
+    uint32_t fr = (fg >> 16) & 0xFF, fgc = (fg >> 8) & 0xFF, fb = fg & 0xFF;
+    uint32_t dr = (dst >> 16) & 0xFF, dgc = (dst >> 8) & 0xFF, db = dst & 0xFF;
+    uint32_t lin_r = ((uint32_t)srgb_to_linear_lut[fr] * a + (uint32_t)srgb_to_linear_lut[dr] * (255 - a)) / 255;
+    uint32_t lin_g = ((uint32_t)srgb_to_linear_lut[fgc] * a + (uint32_t)srgb_to_linear_lut[dgc] * (255 - a)) / 255;
+    uint32_t lin_b = ((uint32_t)srgb_to_linear_lut[fb] * a + (uint32_t)srgb_to_linear_lut[db] * (255 - a)) / 255;
+    return (linear_to_srgb_lut[lin_r] << 16) | (linear_to_srgb_lut[lin_g] << 8) | linear_to_srgb_lut[lin_b];
+}
+
+// Advance the trail one frame. Returns 1 when the quad should be drawn.
+// x0,y0,x1,y1 = current cursor rect in pixels; the trail chases it.
+static int cursor_trail_update(CursorTrail *ct, int x0, int y0, int x1, int y1,
+                               uint64_t now_us, int threshold_ms,
+                               float decay_fast, float decay_slow,
+                               int char_w, int char_h, int cursor_visible) {
+    float dt = ct->updated_at_us ? (float)(now_us - ct->updated_at_us) / 1e6f : 0.0f;
+    if (dt < 0.0f) dt = 0.0f;
+    // Cap the corner step after long stalls so the trail cannot teleport,
+    // but generously: kitty uses the full frame delta (it only caps on a
+    // window switch), so a busy frame must not make the trail crawl.
+    float step_dt = dt > 0.1f ? 0.1f : dt;
+    float fade = decay_slow > 0.01f ? decay_slow : 0.4f;
+
+    if (!cursor_visible) {
+        ct->opacity -= dt / fade;
+        if (ct->opacity < 0.0f) ct->opacity = 0.0f;
+        ct->active = 0;
+        ct->has_pending = 0;
+        ct->prev_edge_valid = 0;
+        ct->needs_render = 0;
+        ct->prev_needs_render = 0;
+        ct->updated_at_us = now_us;
+        return 0;
+    }
+
+    int rect_changed = !ct->prev_edge_valid ||
+                       x0 != ct->last_x0 || y0 != ct->last_y0 ||
+                       x1 != ct->last_x1 || y1 != ct->last_y1;
+
+    if (rect_changed) {
+        if (!ct->prev_edge_valid) {
+            // First observation: corners start on the cursor, no trail
+            ct->cx[0] = ct->cx[1] = (float)x1;
+            ct->cx[2] = ct->cx[3] = (float)x0;
+            ct->cy[0] = ct->cy[3] = (float)y0;
+            ct->cy[1] = ct->cy[2] = (float)y1;
+        } else if (ct->active) {
+            // Already trailing: retarget; corners keep chasing from here
+            ct->has_pending = 0;
+        } else {
+            // Not trailing: wait for the cursor to settle before starting
+            ct->has_pending = 1;
+            ct->pend_x0 = x0; ct->pend_y0 = y0;
+            ct->pend_x1 = x1; ct->pend_y1 = y1;
+            ct->pend_since_us = now_us;
+        }
+        ct->last_x0 = x0; ct->last_y0 = y0;
+        ct->last_x1 = x1; ct->last_y1 = y1;
+        ct->prev_edge_valid = 1;
+    }
+
+    // Accept a pending move once the cursor has held still
+    if (ct->has_pending &&
+        (int64_t)(now_us - ct->pend_since_us) >= (int64_t)threshold_ms * 1000) {
+        ct->has_pending = 0;
+        ct->active = 1;
+    }
+
+    ct->needs_render = 0;
+    if (ct->active) {
+        float tx[4], ty[4];
+        tx[0] = tx[1] = (float)ct->last_x1;
+        tx[2] = tx[3] = (float)ct->last_x0;
+        ty[0] = ty[3] = (float)ct->last_y0;
+        ty[1] = ty[2] = (float)ct->last_y1;
+
+        float center_x = ((float)ct->last_x0 + ct->last_x1) * 0.5f;
+        float center_y = ((float)ct->last_y0 + ct->last_y1) * 0.5f;
+        float ex = (float)(ct->last_x1 - ct->last_x0);
+        float ey = (float)(ct->last_y1 - ct->last_y0);
+        float diag2 = sqrtf(ex * ex + ey * ey) * 0.5f;
+        if (diag2 < 1e-6f) diag2 = 1.0f;
+
+        float dx[4], dy[4], dot[4];
+        float min_dot = 1e30f, max_dot = -1e30f;
+        int any_moving = 0;
+        for (int i = 0; i < 4; i++) {
+            dx[i] = tx[i] - ct->cx[i];
+            dy[i] = ty[i] - ct->cy[i];
+            if (fabsf(dx[i]) < 1e-6f && fabsf(dy[i]) < 1e-6f) {
+                dx[i] = dy[i] = 0.0f;
+                dot[i] = 0.0f;
+                continue;
+            }
+            any_moving = 1;
+            float n = sqrtf(dx[i] * dx[i] + dy[i] * dy[i]);
+            dot[i] = (dx[i] * (tx[i] - center_x) + dy[i] * (ty[i] - center_y)) /
+                     diag2 / (n > 1e-6f ? n : 1.0f);
+            if (dot[i] < min_dot) min_dot = dot[i];
+            if (dot[i] > max_dot) max_dot = dot[i];
+        }
+
+        if (any_moving) {
+            for (int i = 0; i < 4; i++) {
+                if (dx[i] == 0.0f && dy[i] == 0.0f) continue;
+                float decay = (min_dot >= max_dot) ? decay_slow
+                            : decay_slow + (decay_fast - decay_slow) *
+                              (dot[i] - min_dot) / (max_dot - min_dot);
+                if (decay < 0.001f) decay = 0.001f;
+                float step = 1.0f - exp2f(-10.0f * step_dt / decay);
+                ct->cx[i] += dx[i] * step;
+                ct->cy[i] += dy[i] * step;
+            }
+        }
+
+        ct->opacity += dt / fade;  // kitty: full visibility in decay_slow s
+        if (ct->opacity > 1.0f) ct->opacity = 1.0f;
+
+        // Still animating if any corner is more than half a cell from target
+        float dx_thresh = (float)char_w * 0.5f;
+        float dy_thresh = (float)char_h * 0.5f;
+        for (int i = 0; i < 4; i++) {
+            if (fabsf(tx[i] - ct->cx[i]) >= dx_thresh ||
+                fabsf(ty[i] - ct->cy[i]) >= dy_thresh) {
+                ct->needs_render = 1;
+                break;
+            }
+        }
+        if (!ct->needs_render) ct->active = 0;  // settled: stop
+    } else {
+        ct->opacity -= dt / fade;
+        if (ct->opacity < 0.0f) ct->opacity = 0.0f;
+    }
+
+    ct->updated_at_us = now_us;
+    // kitty returns needs_render || needs_render_prev: the frame after the
+    // trail settles must still draw the (converged) quad once so it is
+    // overwritten cleanly instead of popping out of existence.
+    int prev_needs_render = ct->prev_needs_render;
+    ct->prev_needs_render = ct->needs_render;
+    return ct->needs_render || prev_needs_render;
+}
+
+// Scanline-fill the trailing quad with the cursor color at trail opacity
+static void draw_cursor_trail_quad(const CursorTrail *ct) {
+    if (ct->opacity <= 0.02f) return;
+    float min_y = ct->cy[0], max_y = ct->cy[0];
+    for (int i = 1; i < 4; i++) {
+        if (ct->cy[i] < min_y) min_y = ct->cy[i];
+        if (ct->cy[i] > max_y) max_y = ct->cy[i];
+    }
+    int y_start = (int)floorf(min_y);
+    if (y_start < 0) y_start = 0;
+    int y_end = (int)ceilf(max_y);
+    if (y_end >= win_h) y_end = win_h - 1;
+    if (y_end < y_start) return;
+
+    float alpha = ct->opacity;  // kitty: trail_opacity is used at full strength
+    uint32_t fg = COLOR_CURSOR;
+    // Mask out the current cursor rect: the trail must never tint the cursor
+    // itself (kitty trail.slang: opacity *= 1 - in_x * in_y).
+    int mask_y0 = ct->last_y0, mask_y1 = ct->last_y1;
+    int mask_x0 = ct->last_x0, mask_x1 = ct->last_x1;
+    float xs[4];
+    for (int y = y_start; y <= y_end; y++) {
+        float yc = (float)y + 0.5f;
+        int nx = 0;
+        for (int i = 0; i < 4; i++) {
+            int j = (i + 1) & 3;
+            float ey0 = ct->cy[i], ey1 = ct->cy[j];
+            if ((ey0 <= yc && ey1 > yc) || (ey1 <= yc && ey0 > yc)) {
+                float t = (yc - ey0) / (ey1 - ey0);
+                xs[nx++] = ct->cx[i] + t * (ct->cx[j] - ct->cx[i]);
+            }
+        }
+        if (nx < 2) continue;
+        // insertion sort (nx is 2 or 4)
+        for (int a = 1; a < nx; a++) {
+            float v = xs[a];
+            int b = a - 1;
+            while (b >= 0 && xs[b] > v) { xs[b + 1] = xs[b]; b--; }
+            xs[b + 1] = v;
+        }
+        int row_masked = (y >= mask_y0 && y < mask_y1);
+        for (int p = 0; p + 1 < nx; p += 2) {
+            int xa = (int)ceilf(xs[p]);
+            int xb = (int)floorf(xs[p + 1]);
+            if (xa < 0) xa = 0;
+            if (xb >= win_w) xb = win_w - 1;
+            uint32_t *dst = &pixels[(size_t)y * win_w];
+            if (row_masked) {
+                // fill [xa, xb] minus [mask_x0, mask_x1)
+                int left_end = (xa < mask_x0) ? mask_x0 - 1 : xa - 1;
+                if (left_end >= xa) {
+                    int le = left_end > xb ? xb : left_end;
+                    for (int x = xa; x <= le; x++) dst[x] = trail_blend_pixel(fg, dst[x], alpha);
+                }
+                int right_start = (xb >= mask_x1) ? mask_x1 : xb + 1;
+                if (right_start <= xb) {
+                    int rs = right_start < xa ? xa : right_start;
+                    for (int x = rs; x <= xb; x++) dst[x] = trail_blend_pixel(fg, dst[x], alpha);
+                }
+            } else {
+                for (int x = xa; x <= xb; x++) {
+                    dst[x] = trail_blend_pixel(fg, dst[x], alpha);
+                }
+            }
+        }
+    }
+}
+
+// Advance the cursor trail once per main-loop iteration. Runs outside
+// render_frame so output bursts (sync_update early-returns) cannot stall
+// the animation, and so ghost-row cleanup happens even when no frame
+// renders.
+static void cursor_trail_tick(void) {
+    int cur_cx = live_term.cursor_x;
+    int cur_cy = live_term.cursor_y;
+    // Blink must NOT gate the trail: kitty keys only off the cursor
+    // visibility mode (mDECTCEM), so a blinking cursor never cuts the
+    // trail short or resets it mid-animation.
+    int cur_visible = live_term.cursor_visible;
+    if (cursor_trail_ms <= 0 || replay_mode || !cur_visible || scroll_offset != 0 ||
+        cur_cx < 0 || cur_cy < 0 || cur_cx >= cols || cur_cy >= rows) {
+        cursor_trail_frame_active = 0;
+        trail_clear_ghosts();
+        if (cursor_trail_state.prev_edge_valid) cursor_trail_reset();
+        return;
+    }
+    int eff_style = (cursor_style == 0) ? default_cursor_style : cursor_style;
+    int cell_x0 = padding_x + cur_cx * char_w;
+    int cell_y0 = padding_y + cur_cy * char_h;
+    int cx0, cy0, cx1, cy1;
+    if (eff_style == 5 || eff_style == 6) {          // beam
+        cx0 = cell_x0; cy0 = cell_y0;
+        cx1 = cell_x0 + 2; cy1 = cell_y0 + char_h;
+    } else if (eff_style == 3 || eff_style == 4) {  // underline
+        cx0 = cell_x0; cy0 = cell_y0 + char_h - 2;
+        cx1 = cell_x0 + char_w; cy1 = cell_y0 + char_h;
+    } else {                                          // block
+        cx0 = cell_x0; cy0 = cell_y0;
+        cx1 = cell_x0 + char_w; cy1 = cell_y0 + char_h;
+    }
+    int tr_draw = cursor_trail_update(&cursor_trail_state, cx0, cy0, cx1, cy1,
+                                      get_time_us(), cursor_trail_ms,
+                                      cursor_trail_decay_fast, cursor_trail_decay_slow,
+                                      char_w, char_h, 1);
+    // Keep the loop fast while the trail is pending too, so it starts on
+    // time instead of waiting out the idle 20ms poll.
+    cursor_trail_frame_active = tr_draw || cursor_trail_state.has_pending;
+    if (tr_draw) {
+        float min_y = cursor_trail_state.cy[0], max_y = cursor_trail_state.cy[0];
+        for (int i = 1; i < 4; i++) {
+            if (cursor_trail_state.cy[i] < min_y) min_y = cursor_trail_state.cy[i];
+            if (cursor_trail_state.cy[i] > max_y) max_y = cursor_trail_state.cy[i];
+        }
+        int r0 = ((int)floorf(min_y) - padding_y) / char_h;
+        int r1 = ((int)ceilf(max_y) - padding_y) / char_h;
+        if (r0 < 0) r0 = 0;
+        if (r1 >= rows) r1 = rows - 1;
+        for (int rr = r0; rr <= r1; rr++) {
+            if (rr < dirty_cap) dirty[rr] = 1;
+        }
+        trail_ghost_r0 = r0;
+        trail_ghost_r1 = r1;
+    } else {
+        // Trail settled (or never started): clean the rows the last drawn
+        // quad touched, or they keep the quad as a ghost
+        trail_clear_ghosts();
+    }
 }
 
 static void render_frame(void) {
@@ -2199,8 +3356,10 @@ static void render_frame(void) {
     int max_dirty_y = 0;
 
     for (int r = 0; r < rows; r++) {
-        if (!dirty_all && !dirty[r]) continue;
-        dirty[r] = 0;
+        // Rows past dirty_cap (only possible if a reflow realloc failed)
+        // are treated as always-dirty: conservative, never OOB.
+        if (!dirty_all && (r >= dirty_cap || !dirty[r])) continue;
+        if (r < dirty_cap) dirty[r] = 0;
         rendered_any = 1;
 
         int cell_y0 = padding_y + r * char_h;
@@ -2246,7 +3405,7 @@ static void render_frame(void) {
             }
 
             for (size_t c = 0; c < strlen(hud_text) && (int)c < cols; c++) {
-                CachedGlyph *g = get_glyph((unsigned char)hud_text[c]);
+                CachedGlyph *g = get_glyph((unsigned char)hud_text[c], 0);
                 if (g && g->bitmap) {
                     int cell_x0 = padding_x + c * char_w;
                     int base_y = cell_y0 + ascender_px;
@@ -2318,6 +3477,63 @@ static void render_frame(void) {
         }
 
         // Pass 2: Render all glyphs, underlines, and cursor overlays on top of backgrounds
+        // Shaped runs (ligatures) are rendered first; cells consumed by a
+        // shaped glyph keep their underline/cursor treatment but skip the
+        // individual glyph.
+        char shaped_consumed[cols];
+        memset(shaped_consumed, 0, (size_t)cols);
+        if (hb_font && ft_face) {
+            int c0 = 0;
+            while (c0 < cols) {
+                Cell cell;
+                if (!shapable_cell(r, c0, &cell)) { c0++; continue; }
+                uint32_t run_fg = cell_eff_fg(&cell);
+                uint32_t run_bg = cell_eff_bg(&cell);
+                uint32_t cps[512];
+                int n = 0, c1 = c0;
+                while (c1 < cols && n < 512) {
+                    Cell cc;
+                    if (!shapable_cell(r, c1, &cc)) break;
+                    if (cell_eff_fg(&cc) != run_fg || cell_eff_bg(&cc) != run_bg) break;
+                    cps[n++] = cc.codepoint;
+                    c1++;
+                }
+                if (n == 0) { c0++; continue; }
+                hb_buffer_t *hbuf = hb_buffer_create();
+                if (hbuf) {
+                    hb_buffer_add_codepoints(hbuf, cps, (unsigned)n, 0, (unsigned)n);
+                    // HarfBuzz >= 15 no longer infers direction/script from the
+                    // text; without this hb_shape() silently no-ops and the
+                    // "gids" come back as the raw codepoints (kitty calls the
+                    // same guess before shaping).
+                    hb_buffer_guess_segment_properties(hbuf);
+                    hb_shape(hb_font, hbuf, NULL, 0);
+                    unsigned glen = 0;
+                    hb_glyph_info_t *ginfo = hb_buffer_get_glyph_infos(hbuf, &glen);
+                    // Belt and suspenders: a buffer still in UNICODE mode means
+                    // shaping did not happen; its codepoints are not gids.
+                    if (ginfo && glen > 0 && glen <= 2048 &&
+                        hb_buffer_get_content_type(hbuf) == HB_BUFFER_CONTENT_TYPE_GLYPHS) {
+                        int gids[2048], starts[2048], ends[2048];
+                        int mapped = term_ligature_ranges(ginfo, glen, (unsigned)n, gids, starts, ends);
+                        for (int gi = 0; gi < mapped; gi++) {
+                            int start = starts[gi], end = ends[gi];
+                            ShapedGlyph *g = get_shaped_glyph((uint32_t)gids[gi]);
+                            if (!g || !g->bitmap) continue;  // per-cell path covers it
+                            int cell_x0 = padding_x + (c0 + start) * char_w;
+                            int base_y = padding_y + r * char_h + ascender_px;
+                            blit_glyph_alpha(g->bitmap, g->width, g->height,
+                                             cell_x0 + g->left, base_y - g->top, run_fg);
+                            for (int cc = start; cc < end && cc < n; cc++) {
+                                shaped_consumed[c0 + cc] = 1;
+                            }
+                        }
+                    }
+                    hb_buffer_destroy(hbuf);
+                }
+                c0 = c1;
+            }
+        }
         for (int c = 0; c < cols; c++) {
             Cell cell = get_cell(r, c);
             if (cell.flags & FLAG_WIDE_DUMMY) {
@@ -2346,8 +3562,9 @@ static void render_frame(void) {
 
             int cell_x0 = padding_x + c * char_w;
 
-            if (cell.codepoint > 32) {
-                CachedGlyph *g = get_glyph(cell.codepoint);
+            if (cell.codepoint > 32 && !shaped_consumed[c]) {
+                int is_bold = (cell.flags & FLAG_BOLD) && ft_face_bold;
+                CachedGlyph *g = get_glyph(cell.codepoint, is_bold);
                 if (g && g->bitmap) {
                     int base_y = cell_y0 + ascender_px;
                     int gx = cell_x0 + g->left;
@@ -2387,38 +3604,7 @@ static void render_frame(void) {
                             }
                         }
                     } else {
-                        uint32_t fr = (fg >> 16) & 0xFF;
-                        uint32_t fg_val = (fg >> 8) & 0xFF;
-                        uint32_t fb = fg & 0xFF;
-
-                        for (int row = 0; row < g->height; row++) {
-                            int py = gy + row;
-                            if (py < 0 || py >= win_h) continue;
-                            uint8_t *src_row = &g->bitmap[row * g->width];
-                            uint32_t *dst_row = &pixels[py * win_w];
-
-                            for (int col = 0; col < g->width; col++) {
-                                int px = gx + col;
-                                if (px < 0 || px >= win_w) continue;
-                                uint32_t alpha = src_row[col];
-                                if (alpha == 0) continue;
-
-                                if (alpha == 255) {
-                                    dst_row[px] = fg;
-                                } else {
-                                    uint32_t orig = dst_row[px];
-                                    uint32_t obr = (orig >> 16) & 0xFF;
-                                    uint32_t obg = (orig >> 8) & 0xFF;
-                                    uint32_t obb = orig & 0xFF;
-
-                                    uint32_t lin_r = (sq_lut[fr] * alpha + sq_lut[obr] * (255 - alpha)) / 255;
-                                    uint32_t lin_g = (sq_lut[fg_val] * alpha + sq_lut[obg] * (255 - alpha)) / 255;
-                                    uint32_t lin_b = (sq_lut[fb] * alpha + sq_lut[obb] * (255 - alpha)) / 255;
-
-                                    dst_row[px] = ((uint32_t)sqrt_lut[lin_r] << 16) | ((uint32_t)sqrt_lut[lin_g] << 8) | (uint32_t)sqrt_lut[lin_b];
-                                }
-                            }
-                        }
+                        blit_glyph_alpha(g->bitmap, g->width, g->height, gx, gy, fg);
                     }
                 }
             }
@@ -2463,6 +3649,10 @@ static void render_frame(void) {
         }
     }
 
+    if (cursor_trail_state.needs_render && cursor_trail_state.opacity > 0.02f) {
+        draw_cursor_trail_quad(&cursor_trail_state);
+    }
+
     if (dirty_all) {
         int top_h = padding_y;
         int bot_y = padding_y + rows * char_h;
@@ -2497,8 +3687,25 @@ static void render_frame(void) {
     }
 
     if (rendered_any && max_dirty_y > min_dirty_y) {
-        blit_subimage(0, min_dirty_y, 0, min_dirty_y, win_w, max_dirty_y - min_dirty_y);
-        XFlush(dpy);
+#ifdef USE_WAYLAND
+        if (use_wayland) {
+            // Accumulate the dirty band across multiple render_frame() calls
+            // that happen before wayland_present() gets to flush. Without this,
+            // a second render before the first present would overwrite the
+            // first band, losing those pixels.
+            if (wl_dirty_valid) {
+                if (min_dirty_y < wl_dirty_y0) min_dirty_y = wl_dirty_y0;
+                if (max_dirty_y > wl_dirty_y1) max_dirty_y = wl_dirty_y1;
+            }
+            wl_dirty_y0 = min_dirty_y;
+            wl_dirty_y1 = max_dirty_y;
+            wl_dirty_valid = 1;
+        } else
+#endif
+        {
+            blit_subimage(0, min_dirty_y, 0, min_dirty_y, win_w, max_dirty_y - min_dirty_y);
+            XFlush(dpy);
+        }
     }
 }
 
@@ -2584,7 +3791,7 @@ static char *resolve_font_path(const char *pattern_str, int check_family_match, 
 
 static uint32_t parse_hex_color(const char *s, uint32_t default_val) {
     if (!s) return default_val;
-    while (*s == ' ' || *s == '\t' || *s == '"' || *s == '\'') s++;
+    while (*s && (*s == ' ' || *s == '\t' || *s == '"' || *s == '\'')) s++;
     if (*s == '#') s++;
     char hex[7] = {0};
     int len = 0;
@@ -2611,7 +3818,13 @@ static int resolve_config_path(char *out_path, size_t max_len) {
     const char *home = getenv("HOME");
     char path[PATH_MAX];
 
+    // Try goatty config first, then fall back to dwmterm for backward compatibility
     if (xdg && *xdg) {
+        snprintf(path, sizeof(path), "%s/goatty/config", xdg);
+        if (access(path, R_OK) == 0) {
+            snprintf(out_path, max_len, "%s", path);
+            return 1;
+        }
         snprintf(path, sizeof(path), "%s/dwmterm/config", xdg);
         if (access(path, R_OK) == 0) {
             snprintf(out_path, max_len, "%s", path);
@@ -2619,6 +3832,11 @@ static int resolve_config_path(char *out_path, size_t max_len) {
         }
     }
     if (home && *home) {
+        snprintf(path, sizeof(path), "%s/.config/goatty/config", home);
+        if (access(path, R_OK) == 0) {
+            snprintf(out_path, max_len, "%s", path);
+            return 1;
+        }
         snprintf(path, sizeof(path), "%s/.config/dwmterm/config", home);
         if (access(path, R_OK) == 0) {
             snprintf(out_path, max_len, "%s", path);
@@ -2707,15 +3925,16 @@ static void load_config_from_file(const char *config_path) {
                 padding = p;
                 padding_x = p;
                 padding_y = p;
+                padding_user_set = 1;
             }
         } else if (strcasecmp(key, "padding_x") == 0 || strcasecmp(key, "padding-x") == 0 ||
                    strcasecmp(key, "window-padding-x") == 0 || strcasecmp(key, "window_padding_x") == 0) {
             int p = atoi(clean_val);
-            if (p >= 0 && p <= 100) padding_x = p;
+            if (p >= 0 && p <= 100) { padding_x = p; padding_user_set = 1; }
         } else if (strcasecmp(key, "padding_y") == 0 || strcasecmp(key, "padding-y") == 0 ||
                    strcasecmp(key, "window-padding-y") == 0 || strcasecmp(key, "window_padding_y") == 0) {
             int p = atoi(clean_val);
-            if (p >= 0 && p <= 100) padding_y = p;
+            if (p >= 0 && p <= 100) { padding_y = p; padding_user_set = 1; }
         } else if (strcasecmp(key, "cursor_style") == 0 || strcasecmp(key, "cursor-style") == 0 ||
                    strcasecmp(key, "cursor_shape") == 0 || strcasecmp(key, "cursorshape") == 0) {
             if (strcasecmp(clean_val, "bar") == 0 || strcasecmp(clean_val, "beam") == 0 || strcasecmp(clean_val, "line") == 0) {
@@ -2727,6 +3946,17 @@ static void load_config_from_file(const char *config_path) {
             } else if (strcasecmp(clean_val, "underline") == 0) {
                 cursor_style = 4;
                 default_cursor_style = 4;
+            }
+        } else if (strcasecmp(key, "cursor_trail") == 0 || strcasecmp(key, "cursor-trail") == 0) {
+            cursor_trail_ms = atoi(clean_val);
+            if (cursor_trail_ms < 0) cursor_trail_ms = 0;
+        } else if (strcasecmp(key, "cursor_trail_decay") == 0 ||
+                   strcasecmp(key, "cursor-trail-decay") == 0) {
+            float fast = 0.1f, slow = 0.4f;
+            if (sscanf(clean_val, "%f %f", &fast, &slow) == 2 &&
+                fast > 0.001f && slow >= fast) {
+                cursor_trail_decay_fast = fast;
+                cursor_trail_decay_slow = slow;
             }
         } else if (strcasecmp(key, "cursor_blink") == 0 || strcasecmp(key, "cursor-blink") == 0 ||
                    strcasecmp(key, "cursor-style-blink") == 0 || strcasecmp(key, "cursor_style_blink") == 0) {
@@ -2741,6 +3971,36 @@ static void load_config_from_file(const char *config_path) {
             }
         } else if (strcasecmp(key, "keybind") == 0 || strcasecmp(key, "keybinding") == 0 || strcasecmp(key, "bind") == 0) {
             parse_keybind_line(clean_val);
+        } else if (strcasecmp(key, "shell_integration") == 0 || strcasecmp(key, "shell-integration") == 0) {
+            shell_integration = (strcasecmp(clean_val, "true") == 0 || strcasecmp(clean_val, "1") == 0 ||
+                                 strcasecmp(clean_val, "yes") == 0 || strcasecmp(clean_val, "enabled") == 0);
+        } else if (strcasecmp(key, "hinting") == 0) {
+            if (strcasecmp(clean_val, "none") == 0 || strcasecmp(clean_val, "0") == 0 ||
+                strcasecmp(clean_val, "false") == 0) {
+                hinting_mode = 0;
+            } else if (strcasecmp(clean_val, "light") == 0 || strcasecmp(clean_val, "1") == 0) {
+                hinting_mode = 1;
+            } else if (strcasecmp(clean_val, "full") == 0 || strcasecmp(clean_val, "2") == 0 ||
+                       strcasecmp(clean_val, "true") == 0) {
+                hinting_mode = 2;
+            }
+        } else if (strcasecmp(key, "opacity") == 0 || strcasecmp(key, "background_opacity") == 0 ||
+                   strcasecmp(key, "background-opacity") == 0 || strcasecmp(key, "alpha") == 0) {
+            double op = atof(clean_val);
+            if (op > 0.0 && op <= 1.0) window_opacity = op;
+        } else if (strcasecmp(key, "scrollback") == 0 || strcasecmp(key, "scrollback_lines") == 0 ||
+                   strcasecmp(key, "history") == 0 || strcasecmp(key, "max_history") == 0 ||
+                   strcasecmp(key, "history_lines") == 0) {
+            int sb = atoi(clean_val);
+            if (sb >= 256) {
+                if (sb > MAX_HIST_CAP) sb = MAX_HIST_CAP;
+                hist_max = sb;
+            }
+        } else if (strcasecmp(key, "debug_keyboard") == 0 || strcasecmp(key, "debug-keyboard") == 0) {
+            if (strcasecmp(clean_val, "true") == 0 || strcasecmp(clean_val, "1") == 0 ||
+                strcasecmp(clean_val, "yes") == 0 || strcasecmp(clean_val, "on") == 0) {
+                debug_keyboard = 1;
+            }
         } else if (strcasecmp(key, "copy_keys") == 0 || strcasecmp(key, "copy_key") == 0 ||
                    strcasecmp(key, "copy-keys") == 0 || strcasecmp(key, "copy-key") == 0) {
             parse_key_list(clean_val, ACTION_COPY);
@@ -2772,8 +4032,14 @@ static int resolve_theme_path(char *out_path, size_t max_len) {
     const char *home = getenv("HOME");
     char path[PATH_MAX];
 
-    // 1. User explicit override: $XDG_CONFIG_HOME/dwmterm/colors or ~/.config/dwmterm/colors
+    // 1. User explicit override: $XDG_CONFIG_HOME/goatty/colors or ~/.config/goatty/colors
+    //    (falls back to ~/.config/dwmterm/colors for backward compatibility)
     if (xdg && *xdg) {
+        snprintf(path, sizeof(path), "%s/goatty/colors", xdg);
+        if (access(path, R_OK) == 0) {
+            snprintf(out_path, max_len, "%s", path);
+            return 1;
+        }
         snprintf(path, sizeof(path), "%s/dwmterm/colors", xdg);
         if (access(path, R_OK) == 0) {
             snprintf(out_path, max_len, "%s", path);
@@ -2781,6 +4047,11 @@ static int resolve_theme_path(char *out_path, size_t max_len) {
         }
     }
     if (home && *home) {
+        snprintf(path, sizeof(path), "%s/.config/goatty/colors", home);
+        if (access(path, R_OK) == 0) {
+            snprintf(out_path, max_len, "%s", path);
+            return 1;
+        }
         snprintf(path, sizeof(path), "%s/.config/dwmterm/colors", home);
         if (access(path, R_OK) == 0) {
             snprintf(out_path, max_len, "%s", path);
@@ -3109,18 +4380,824 @@ static void check_and_reload_theme(void) {
 static void configure_child_env(void) {
     setenv("TERM", "xterm-256color", 1);
     setenv("COLORTERM", "truecolor", 1);
-    setenv("TERM_PROGRAM", "dwmterm", 0);
+    setenv("TERM_PROGRAM", "goatty", 0);
     setenv("TERM_PROGRAM_VERSION", VERSION, 0);
 #ifdef DATADIR
-    setenv("DWMTERM_DATADIR", DATADIR, 0);
+    setenv("GOATTY_DATADIR", DATADIR, 0);
 #endif
+    if (shell_integration) {
+        // Let fish autoload kitty's shell integration (OSC 133 prompt marks
+        // power click-to-move-cursor). The integration script removes its own
+        // XDG_DATA_DIRS entry and erases this variable once loaded.
+        static const char *si_dir = "/usr/lib/kitty/shell-integration";
+        if (access("/usr/lib/kitty/shell-integration/fish/vendor_conf.d", F_OK) == 0) {
+            const char *xdg = getenv("XDG_DATA_DIRS");
+            char newdirs[4096];
+            if (xdg && *xdg) snprintf(newdirs, sizeof(newdirs), "%s:%s", si_dir, xdg);
+            else snprintf(newdirs, sizeof(newdirs), "%s", si_dir);
+            setenv("XDG_DATA_DIRS", newdirs, 1);
+            setenv("KITTY_FISH_XDG_DATA_DIR", si_dir, 1);
+            setenv("KITTY_SHELL_INTEGRATION", "enabled", 1);
+        }
+    }
 }
 
-static void handle_key_press_event(KeySym ksym, unsigned int state, const char *kbuf, int len) {
-    if (is_modifier_keysym(ksym)) {
-        return;
+// ============================================================================
+// Kitty keyboard protocol encoder (port of kitty's key_encoding.c)
+// ============================================================================
+
+typedef struct {
+    uint32_t key;           // kitty key number: codepoint or KFK_* functional code
+    uint32_t shifted_key;   // shifted variant for alternate reporting (0 if none)
+    uint32_t alternate_key; // alternate-layout variant (0 if none)
+    unsigned int mods;      // KBD_MOD_* bitfield
+    int action;             // KBD_ACT_*
+    const char *text;       // UTF-8 text associated with the event (may be NULL)
+    int has_text;
+    uint32_t serial;        // serial to report (0 = do not report)
+} KbdKeyEvent;
+
+typedef struct {
+    uint32_t key, shifted_key, alternate_key;
+    int add_alternates, has_mods, add_actions, add_text;
+    char encoded_mods[8];
+    const char *text;
+    int action;
+    uint32_t serial;
+} KbdEncodingData;
+
+static int kbd_is_modifier_key(uint32_t key) {
+    return (key >= KFK_LEFT_SHIFT && key <= KFK_ISO_LEVEL5_SHIFT) ||
+           key == KFK_CAPS_LOCK || key == KFK_SCROLL_LOCK || key == KFK_NUM_LOCK;
+}
+
+static void kbd_init_encoding_data(KbdEncodingData *ans, const KbdKeyEvent *ev, unsigned int kflags) {
+    const int report_events = (kflags & KBD_FLAG_EVENT_TYPES) != 0;
+    const int report_alternates = (kflags & KBD_FLAG_ALTERNATES) != 0;
+    const int embed_text = (kflags & KBD_FLAG_TEXT) != 0;
+
+    ans->add_actions = report_events && ev->action != KBD_ACT_PRESS;
+    ans->has_mods = ev->mods != 0;
+    snprintf(ans->encoded_mods, sizeof(ans->encoded_mods), "%u", ev->mods + 1);
+    ans->add_alternates = report_alternates &&
+                          ((ev->shifted_key && (ev->mods & KBD_MOD_SHIFT)) || ev->alternate_key);
+    if (ans->add_alternates) {
+        if (ev->mods & KBD_MOD_SHIFT) ans->shifted_key = ev->shifted_key;
+        ans->alternate_key = ev->alternate_key;
+    }
+    ans->action = ev->action;
+    ans->key = ev->key;
+    ans->add_text = embed_text && ev->has_text && ev->text && ev->text[0];
+    ans->text = ev->text;
+    ans->serial = ((kflags & KBD_FLAG_SERIALS) && ev->serial) ? ev->serial : 0;
+}
+
+// Appends to output at *pos, only if it fits whole before limit; returns 0 if not
+static int kbd_append(char *output, int *pos, int limit, const char *fmt, ...) {
+    if (*pos >= limit) return 0;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(output + *pos, (size_t)(limit - *pos + 1), fmt, ap);
+    va_end(ap);
+    if (n < 0 || *pos + n > limit) {
+        output[*pos] = 0;
+        return 0;
+    }
+    *pos += n;
+    return 1;
+}
+
+static int kbd_serialize(const KbdEncodingData *data, char *output, int out_max, char csi_trailer) {
+    int pos = 0;
+    const int limit = out_max - 2;
+    int second_field_not_empty = data->has_mods || data->add_actions;
+    int third_field_not_empty = data->add_text;
+    int add_report = data->serial != 0;
+    char report[16] = {0};
+    if (add_report) snprintf(report, sizeof(report), ";%u", data->serial);
+    int text_limit = limit - (int)strlen(report) - (add_report ? 1 : 0);
+
+    kbd_append(output, &pos, limit, "\x1b[");
+    if (data->key != 1 || data->add_alternates || second_field_not_empty ||
+        third_field_not_empty || add_report) {
+        kbd_append(output, &pos, limit, "%u", data->key);
+    }
+    if (data->add_alternates) {
+        kbd_append(output, &pos, limit, ":");
+        if (data->shifted_key) kbd_append(output, &pos, limit, "%u", data->shifted_key);
+        if (data->alternate_key) kbd_append(output, &pos, limit, ":%u", data->alternate_key);
+    }
+    if (second_field_not_empty || third_field_not_empty || add_report) {
+        kbd_append(output, &pos, limit, ";");
+        if (second_field_not_empty) kbd_append(output, &pos, limit, "%s", data->encoded_mods);
+        else if (add_report) kbd_append(output, &pos, limit, "1");
+        if (data->add_actions) kbd_append(output, &pos, limit, ":%u", data->action + 1);
+    }
+    int third_field_written = 0;
+    if (third_field_not_empty) {
+        const char *p = data->text;
+        uint32_t codep;
+        int fits = 1;
+        while (*p && fits) {
+            // decode one whole UTF-8 code point; invalid bytes are skipped
+            const unsigned char *s = (const unsigned char *)p;
+            int rem;
+            if (s[0] < 0x80) { codep = s[0]; rem = 0; }
+            else if ((s[0] & 0xE0) == 0xC0) { codep = s[0] & 0x1F; rem = 1; }
+            else if ((s[0] & 0xF0) == 0xE0) { codep = s[0] & 0x0F; rem = 2; }
+            else if ((s[0] & 0xF8) == 0xF0) { codep = s[0] & 0x07; rem = 3; }
+            else { p++; continue; }
+            int bad = 0;
+            for (int i = 1; i <= rem; i++) {
+                if ((s[i] & 0xC0) != 0x80) { bad = 1; break; }
+                codep = (codep << 6) | (s[i] & 0x3F);
+            }
+            p += 1 + rem;
+            if (bad) continue;
+            fits = kbd_append(output, &pos, text_limit,
+                              third_field_written ? ":%u" : ";%u", codep);
+            third_field_written |= fits;
+        }
+    }
+    if (add_report) {
+        if (!third_field_written) kbd_append(output, &pos, limit, ";");
+        kbd_append(output, &pos, limit, "%s", report);
+    }
+    output[pos++] = csi_trailer;
+    output[pos] = 0;
+    return pos;
+}
+
+static uint32_t kbd_convert_kp_key(uint32_t key_number) {
+    switch (key_number) {
+        case KFK_KP_ENTER: return KFK_ENTER;
+        case KFK_KP_HOME: return KFK_HOME;
+        case KFK_KP_END: return KFK_END;
+        case KFK_KP_INSERT: return KFK_INSERT;
+        case KFK_KP_DELETE: return KFK_DELETE;
+        case KFK_KP_PAGE_UP: return KFK_PAGE_UP;
+        case KFK_KP_PAGE_DOWN: return KFK_PAGE_DOWN;
+        case KFK_KP_UP: return KFK_UP;
+        case KFK_KP_DOWN: return KFK_DOWN;
+        case KFK_KP_LEFT: return KFK_LEFT;
+        case KFK_KP_RIGHT: return KFK_RIGHT;
+        case KFK_KP_DECIMAL: return '.';
+        case KFK_KP_DIVIDE: return '/';
+        case KFK_KP_MULTIPLY: return '*';
+        case KFK_KP_SUBTRACT: return '-';
+        case KFK_KP_ADD: return '+';
+        case KFK_KP_EQUAL: return '=';
+        default: break;
+    }
+    if (key_number >= KFK_KP_0 && key_number <= KFK_KP_9) {
+        return (uint32_t)('0' + (key_number - KFK_KP_0));
+    }
+    return key_number;
+}
+
+static int kbd_legacy_functional_with_mods(uint32_t key_number, const KbdKeyEvent *ev,
+                                           char *output, int out_max) {
+    const char *prefix = (ev->mods & KBD_MOD_ALT) ? "\x1b" : "";
+    const char *main_bytes = "";
+    switch (key_number) {
+        case KFK_ENTER: main_bytes = "\x0d"; break;
+        case KFK_ESCAPE: main_bytes = "\x1b"; break;
+        case KFK_BACKSPACE: main_bytes = (ev->mods & KBD_MOD_CTRL) ? "\x08" : "\x7f"; break;
+        case KFK_TAB:
+            if (ev->mods & KBD_MOD_SHIFT) {
+                prefix = (ev->mods & KBD_MOD_ALT) ? "\x1b\x1b" : "\x1b";
+                main_bytes = "[Z";
+            } else {
+                main_bytes = "\t";
+            }
+            break;
+        default: return -1;
+    }
+    return snprintf(output, (size_t)out_max, "%s%s", prefix, main_bytes);
+}
+
+static int kbd_encode_function_key(const KbdKeyEvent *ev, unsigned int kflags,
+                                   int cursor_key_mode, char *output, int out_max) {
+    const int disambiguate = (kflags & KBD_FLAG_DISAMBIGUATE) != 0;
+    const int report_events = (kflags & KBD_FLAG_EVENT_TYPES) != 0;
+    const int all_keys = (kflags & KBD_FLAG_ALL_KEYS) != 0;
+    const int legacy_mode = !report_events && !disambiguate && !all_keys;
+
+    char csi_trailer = 'u';
+    uint32_t key_number = ev->key;
+
+    if (cursor_key_mode && legacy_mode && !ev->mods) {
+        switch (key_number) {
+            case KFK_UP: return snprintf(output, (size_t)out_max, "\x1bOA");
+            case KFK_DOWN: return snprintf(output, (size_t)out_max, "\x1bOB");
+            case KFK_RIGHT: return snprintf(output, (size_t)out_max, "\x1bOC");
+            case KFK_LEFT: return snprintf(output, (size_t)out_max, "\x1bOD");
+            case KFK_KP_BEGIN: return snprintf(output, (size_t)out_max, "\x1bOE");
+            case KFK_END: return snprintf(output, (size_t)out_max, "\x1bOF");
+            case KFK_HOME: return snprintf(output, (size_t)out_max, "\x1bOH");
+            default: break;
+        }
     }
 
+    if (!ev->mods) {
+        if (!disambiguate && !all_keys && key_number == KFK_ESCAPE) {
+            return snprintf(output, (size_t)out_max, "\x1b");
+        }
+        if (legacy_mode) {
+            switch (key_number) {
+                case KFK_F1: return snprintf(output, (size_t)out_max, "\x1bOP");
+                case KFK_F2: return snprintf(output, (size_t)out_max, "\x1bOQ");
+                case KFK_F3: return snprintf(output, (size_t)out_max, "\x1bOR");
+                case KFK_F4: return snprintf(output, (size_t)out_max, "\x1bOS");
+                default: break;
+            }
+        }
+        if (!all_keys) {
+            switch (key_number) {
+                case KFK_ENTER:
+                    if (ev->action == KBD_ACT_RELEASE) return 0;
+                    return snprintf(output, (size_t)out_max, "\r");
+                case KFK_BACKSPACE:
+                    if (ev->action == KBD_ACT_RELEASE) return 0;
+                    return snprintf(output, (size_t)out_max, "\x7f");
+                case KFK_TAB:
+                    if (ev->action == KBD_ACT_RELEASE) return 0;
+                    return snprintf(output, (size_t)out_max, "\t");
+                default: break;
+            }
+        }
+    } else if (legacy_mode) {
+        int num = kbd_legacy_functional_with_mods(key_number, ev, output, out_max);
+        if (num > -1) return num;
+    }
+
+    if (!(ev->mods & ~KBD_LOCK_MASK) && !all_keys) {
+        switch (key_number) {
+            case KFK_ENTER:
+                if (ev->action == KBD_ACT_RELEASE) return 0;
+                return snprintf(output, (size_t)out_max, "\r");
+            case KFK_BACKSPACE:
+                if (ev->action == KBD_ACT_RELEASE) return 0;
+                return snprintf(output, (size_t)out_max, "\x7f");
+            case KFK_TAB:
+                if (ev->action == KBD_ACT_RELEASE) return 0;
+                return snprintf(output, (size_t)out_max, "\t");
+            default: break;
+        }
+    }
+
+    switch (key_number) {
+        case KFK_ESCAPE: key_number = 27; csi_trailer = 'u'; break;
+        case KFK_ENTER: key_number = 13; csi_trailer = 'u'; break;
+        case KFK_TAB: key_number = 9; csi_trailer = 'u'; break;
+        case KFK_BACKSPACE: key_number = 127; csi_trailer = 'u'; break;
+        case KFK_INSERT: key_number = 2; csi_trailer = '~'; break;
+        case KFK_DELETE: key_number = 3; csi_trailer = '~'; break;
+        case KFK_LEFT: key_number = 1; csi_trailer = 'D'; break;
+        case KFK_RIGHT: key_number = 1; csi_trailer = 'C'; break;
+        case KFK_UP: key_number = 1; csi_trailer = 'A'; break;
+        case KFK_DOWN: key_number = 1; csi_trailer = 'B'; break;
+        case KFK_PAGE_UP: key_number = 5; csi_trailer = '~'; break;
+        case KFK_PAGE_DOWN: key_number = 6; csi_trailer = '~'; break;
+        case KFK_HOME: key_number = 1; csi_trailer = 'H'; break;
+        case KFK_END: key_number = 1; csi_trailer = 'F'; break;
+        case KFK_F1: key_number = 1; csi_trailer = 'P'; break;
+        case KFK_F2: key_number = 1; csi_trailer = 'Q'; break;
+        case KFK_F3: key_number = 13; csi_trailer = '~'; break;
+        case KFK_F4: key_number = 1; csi_trailer = 'S'; break;
+        case KFK_F5: key_number = 15; csi_trailer = '~'; break;
+        case KFK_F6: key_number = 17; csi_trailer = '~'; break;
+        case KFK_F7: key_number = 18; csi_trailer = '~'; break;
+        case KFK_F8: key_number = 19; csi_trailer = '~'; break;
+        case KFK_F9: key_number = 20; csi_trailer = '~'; break;
+        case KFK_F10: key_number = 21; csi_trailer = '~'; break;
+        case KFK_F11: key_number = 23; csi_trailer = '~'; break;
+        case KFK_F12: key_number = 24; csi_trailer = '~'; break;
+        case KFK_KP_BEGIN: key_number = 1; csi_trailer = 'E'; break;
+        case KFK_MENU:
+            // use the same encoding as xterm for this key in legacy mode (F16)
+            if (legacy_mode) { key_number = 29; csi_trailer = '~'; }
+            break;
+        default: break;
+    }
+
+    KbdEncodingData ed;
+    memset(&ed, 0, sizeof(ed));
+    kbd_init_encoding_data(&ed, ev, kflags);
+    ed.key = key_number;
+    ed.add_alternates = 0;
+    return kbd_serialize(&ed, output, out_max, csi_trailer);
+}
+
+// xterm ctrl-key mapping (same generated table as kitty)
+static char kbd_ctrled_key(char key) {
+    switch (key) {
+        case ' ': return 0;
+        case '/': return 31;
+        case '0': return 48;
+        case '1': return 49;
+        case '2': return 0;
+        case '3': return 27;
+        case '4': return 28;
+        case '5': return 29;
+        case '6': return 30;
+        case '7': return 31;
+        case '8': return 127;
+        case '9': return 57;
+        case '?': return 127;
+        case '@': return 0;
+        case '[': return 27;
+        case '\\': return 28;
+        case ']': return 29;
+        case '^': return 30;
+        case '_': return 31;
+        case '~': return 30;
+        default:
+            if (key >= 'a' && key <= 'z') return (char)(key - 'a' + 1);
+            return key;
+    }
+}
+
+static int kbd_encode_printable_ascii_legacy(const KbdKeyEvent *ev, unsigned int mods,
+                                             char *output, int out_max) {
+    if (!mods) return snprintf(output, (size_t)out_max, "%c", (char)ev->key);
+
+    char key = (char)ev->key;
+    if (mods & KBD_MOD_SHIFT) {
+        uint32_t shifted = ev->shifted_key;
+        if (shifted && shifted != ev->key &&
+            (!(mods & KBD_MOD_CTRL) || ev->key < 'a' || ev->key > 'z')) {
+            key = (char)shifted;
+            mods &= (unsigned)~KBD_MOD_SHIFT;
+        }
+    }
+
+    if (mods == KBD_MOD_SHIFT) return snprintf(output, (size_t)out_max, "%c", key);
+    if (mods == KBD_MOD_ALT) return snprintf(output, (size_t)out_max, "\x1b%c", key);
+    if (mods == KBD_MOD_CTRL) return snprintf(output, (size_t)out_max, "%c", kbd_ctrled_key(key));
+    if (mods == (KBD_MOD_CTRL | KBD_MOD_ALT)) {
+        return snprintf(output, (size_t)out_max, "\x1b%c", kbd_ctrled_key(key));
+    }
+    if (key == ' ') {
+        if (mods == (KBD_MOD_CTRL | KBD_MOD_SHIFT)) {
+            return snprintf(output, (size_t)out_max, "%c", kbd_ctrled_key(' '));
+        }
+        if (mods == (KBD_MOD_ALT | KBD_MOD_SHIFT)) {
+            return snprintf(output, (size_t)out_max, "\x1b%c", key);
+        }
+    }
+    return 0;
+}
+
+static int kbd_is_legacy_ascii_key(uint32_t key) {
+    if (key >= 'a' && key <= 'z') return 1;
+    if (key >= '0' && key <= '9') return 1;
+    switch (key) {
+        case '!': case '@': case '#': case '$': case '%': case '^': case '&':
+        case '*': case '(': case ')': case '`': case '~': case '-': case '_':
+        case '=': case '+': case '[': case '{': case ']': case '}': case '\\':
+        case '|': case ';': case ':': case '\'': case '"': case ',': case '<':
+        case '.': case '>': case '/': case '?': case ' ':
+            return 1;
+        default: return 0;
+    }
+}
+
+// Encode a key event for the pty.
+// Returns: >0 = bytes written to output; 0 = nothing to send;
+//          -1 = send ev->text to the child as-is (text passthrough).
+static int kbd_encode_key_event(const KbdKeyEvent *e, int cursor_key_mode,
+                                unsigned int kflags, char *output, int out_max) {
+    const int disambiguate = (kflags & KBD_FLAG_DISAMBIGUATE) != 0;
+    const int report_events = (kflags & KBD_FLAG_EVENT_TYPES) != 0;
+    const int all_keys = (kflags & KBD_FLAG_ALL_KEYS) != 0;
+
+    // Modifier keys are only reported in all-keys mode
+    if (!all_keys && kbd_is_modifier_key(e->key)) return 0;
+    if (!e->key && !e->has_text) return 0;
+
+    // Lock modifiers are reported only with enhancements that change the
+    // encoding of keys, not with the pure additions
+    unsigned int mods = e->mods;
+    if (!(kflags & ~(KBD_FLAG_ALTERNATES | KBD_FLAG_SERIALS))) mods &= ~KBD_LOCK_MASK;
+
+    KbdKeyEvent ev = *e;
+    ev.mods = mods;
+
+    if (!disambiguate && !all_keys && ev.key >= KFK_KP_0 && ev.key <= KFK_KP_BEGIN) {
+        ev.key = kbd_convert_kp_key(ev.key);
+    }
+
+    if (!all_keys && ev.has_text && ev.text && ev.text[0] &&
+        (ev.action == KBD_ACT_PRESS || ev.action == KBD_ACT_REPEAT)) {
+        return -1;  // send text to child as-is
+    }
+
+    if (!report_events && ev.action == KBD_ACT_RELEASE) return 0;
+
+    if (ev.key >= KFK_FIRST && ev.key <= KFK_LAST) {
+        return kbd_encode_function_key(&ev, kflags, cursor_key_mode, output, out_max);
+    }
+
+    KbdEncodingData ed;
+    memset(&ed, 0, sizeof(ed));
+    kbd_init_encoding_data(&ed, &ev, kflags);
+    int simple_encoding_ok = !ed.add_actions && !ed.add_alternates && !ed.add_text;
+
+    if (simple_encoding_ok) {
+        if (!ed.has_mods) {
+            if (all_keys) return kbd_serialize(&ed, output, out_max, 'u');
+            return codepoint_to_utf8(ev.key, output);
+        }
+        if (!disambiguate && !all_keys) {
+            if (kbd_is_legacy_ascii_key(ev.key) ||
+                (ev.shifted_key && kbd_is_legacy_ascii_key(ev.shifted_key))) {
+                int ret = kbd_encode_printable_ascii_legacy(&ev, mods, output, out_max);
+                if (ret > 0) return ret;
+            }
+            if ((mods == KBD_MOD_CTRL || mods == KBD_MOD_ALT ||
+                 mods == (KBD_MOD_CTRL | KBD_MOD_ALT)) &&
+                ev.alternate_key && !kbd_is_legacy_ascii_key(ev.key) &&
+                kbd_is_legacy_ascii_key(ev.alternate_key)) {
+                KbdKeyEvent alternate = ev;
+                alternate.key = ev.alternate_key;
+                alternate.alternate_key = 0;
+                alternate.shifted_key = 0;
+                int ret = kbd_encode_printable_ascii_legacy(&alternate, mods, output, out_max);
+                if (ret > 0) return ret;
+            }
+        }
+    }
+
+    return kbd_serialize(&ed, output, out_max, 'u');
+}
+
+// ============================================================================
+// X11 glue for the kitty keyboard protocol
+// ============================================================================
+
+// Pressed-key tracking to resolve press/repeat/release (GLFW semantics:
+// a press while the same keycode is already down is a repeat; a release
+// without a preceding press is ignored).
+#define KBD_PRESSED_TRACK 16
+static KeyCode pressed_keycodes[KBD_PRESSED_TRACK];
+static int pressed_key_count = 0;
+
+static int kbd_find_pressed(KeyCode kc) {
+    for (int i = 0; i < pressed_key_count; i++) {
+        if (pressed_keycodes[i] == kc) return i;
+    }
+    return -1;
+}
+
+static void kbd_mark_pressed(KeyCode kc, int down) {
+    int idx = kbd_find_pressed(kc);
+    if (down) {
+        if (idx < 0 && pressed_key_count < KBD_PRESSED_TRACK) {
+            pressed_keycodes[pressed_key_count++] = kc;
+        }
+    } else if (idx >= 0) {
+        pressed_keycodes[idx] = pressed_keycodes[--pressed_key_count];
+    }
+}
+
+// Serial numbers for the serials enhancement: random start, random increments
+// of at most 65536, wrapping from INT32_MAX to 1 (splitmix64, like kitty).
+static uint64_t kbd_serial_rng = 0;
+static uint32_t kbd_serial_state = 0;
+
+static uint64_t kbd_splitmix64(void) {
+    uint64_t z = (kbd_serial_rng += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static uint32_t kbd_next_serial(void) {
+    if (!kbd_serial_state) {
+        kbd_serial_rng = (uint64_t)get_time_us() ^ ((uint64_t)getpid() << 32);
+        kbd_serial_state = 1u + (uint32_t)(kbd_splitmix64() % 2147483647ULL);
+    }
+    uint16_t step = (uint16_t)kbd_splitmix64();
+    const uint64_t next = (uint64_t)kbd_serial_state + 1u + step;
+    kbd_serial_state = (uint32_t)(next > 2147483647ULL ? next - 2147483647ULL : next);
+    return kbd_serial_state;
+}
+
+static uint32_t kbd_x11_keysym_to_functional(KeySym ks) {
+    switch (ks) {
+        case XK_Escape: return KFK_ESCAPE;
+        case XK_Return: return KFK_ENTER;
+        case XK_Tab: return KFK_TAB;
+        case XK_ISO_Left_Tab: return KFK_TAB;
+        case XK_BackSpace: return KFK_BACKSPACE;
+        case XK_Insert: return KFK_INSERT;
+        case XK_Delete: return KFK_DELETE;
+        case XK_Left: return KFK_LEFT;
+        case XK_Right: return KFK_RIGHT;
+        case XK_Up: return KFK_UP;
+        case XK_Down: return KFK_DOWN;
+        case XK_Page_Up: return KFK_PAGE_UP;
+        case XK_Page_Down: return KFK_PAGE_DOWN;
+        case XK_Home: return KFK_HOME;
+        case XK_End: return KFK_END;
+        case XK_Caps_Lock: return KFK_CAPS_LOCK;
+        case XK_Scroll_Lock: return KFK_SCROLL_LOCK;
+        case XK_Num_Lock: return KFK_NUM_LOCK;
+        case XK_Print: return KFK_PRINT_SCREEN;
+        case XK_Pause: return KFK_PAUSE;
+        case XK_Menu: return KFK_MENU;
+        case XK_F1: return KFK_F1;
+        case XK_F2: return KFK_F2;
+        case XK_F3: return KFK_F3;
+        case XK_F4: return KFK_F4;
+        case XK_F5: return KFK_F5;
+        case XK_F6: return KFK_F6;
+        case XK_F7: return KFK_F7;
+        case XK_F8: return KFK_F8;
+        case XK_F9: return KFK_F9;
+        case XK_F10: return KFK_F10;
+        case XK_F11: return KFK_F11;
+        case XK_F12: return KFK_F12;
+        case XK_KP_0:
+        case XK_KP_1:
+        case XK_KP_2:
+        case XK_KP_3:
+        case XK_KP_4:
+        case XK_KP_5:
+        case XK_KP_6:
+        case XK_KP_7:
+        case XK_KP_8:
+        case XK_KP_9:
+            return KFK_KP_0 + (uint32_t)(ks - XK_KP_0);
+        case XK_KP_Multiply: return KFK_KP_MULTIPLY;
+        case XK_KP_Add: return KFK_KP_ADD;
+        case XK_KP_Subtract: return KFK_KP_SUBTRACT;
+        case XK_KP_Decimal: return KFK_KP_DECIMAL;
+        case XK_KP_Divide: return KFK_KP_DIVIDE;
+        case XK_KP_Enter: return KFK_KP_ENTER;
+        case XK_KP_Equal: return KFK_KP_EQUAL;
+        case XK_KP_Separator: return KFK_KP_SEPARATOR;
+        case XK_KP_Left: return KFK_KP_LEFT;
+        case XK_KP_Right: return KFK_KP_RIGHT;
+        case XK_KP_Up: return KFK_KP_UP;
+        case XK_KP_Down: return KFK_KP_DOWN;
+        case XK_KP_Page_Up: return KFK_KP_PAGE_UP;
+        case XK_KP_Page_Down: return KFK_KP_PAGE_DOWN;
+        case XK_KP_Home: return KFK_KP_HOME;
+        case XK_KP_End: return KFK_KP_END;
+        case XK_KP_Insert: return KFK_KP_INSERT;
+        case XK_KP_Delete: return KFK_KP_DELETE;
+        case XK_KP_Begin:
+        case XK_Begin: return KFK_KP_BEGIN;
+        case XF86XK_AudioPlay: return KFK_MEDIA_PLAY;
+        case XF86XK_AudioPause: return KFK_MEDIA_PAUSE;
+        case XF86XK_AudioStop: return KFK_MEDIA_STOP;
+        case XF86XK_AudioPrev: return KFK_MEDIA_TRACK_PREVIOUS;
+        case XF86XK_AudioNext: return KFK_MEDIA_TRACK_NEXT;
+        case XF86XK_AudioForward: return KFK_MEDIA_FAST_FORWARD;
+        case XF86XK_AudioRewind: return KFK_MEDIA_REWIND;
+        case XF86XK_AudioRecord: return KFK_MEDIA_RECORD;
+        case XF86XK_AudioLowerVolume: return KFK_LOWER_VOLUME;
+        case XF86XK_AudioRaiseVolume: return KFK_RAISE_VOLUME;
+        case XF86XK_AudioMute: return KFK_MUTE_VOLUME;
+        case XK_Shift_L: return KFK_LEFT_SHIFT;
+        case XK_Control_L: return KFK_LEFT_CONTROL;
+        case XK_Alt_L: return KFK_LEFT_ALT;
+        case XK_Super_L: return KFK_LEFT_SUPER;
+        case XK_Hyper_L: return KFK_LEFT_HYPER;
+        case XK_Meta_L: return KFK_LEFT_META;
+        case XK_Shift_R: return KFK_RIGHT_SHIFT;
+        case XK_Control_R: return KFK_RIGHT_CONTROL;
+        case XK_Alt_R: return KFK_RIGHT_ALT;
+        case XK_Super_R: return KFK_RIGHT_SUPER;
+        case XK_Hyper_R: return KFK_RIGHT_HYPER;
+        case XK_Meta_R: return KFK_RIGHT_META;
+        default: break;
+    }
+    if (ks >= XK_F13 && ks <= XK_F35) {
+        return KFK_F13 + (uint32_t)(ks - XK_F13);
+    }
+    return 0;
+}
+
+// Map a text-producing keysym to its Unicode code point (0 if not text).
+static uint32_t kbd_x11_keysym_to_codepoint(KeySym ks) {
+    if (ks >= 0x20 && ks <= 0x7E) return (uint32_t)ks;      // ASCII
+    if (ks >= 0xA0 && ks <= 0xFF) return (uint32_t)ks;      // Latin-1
+    // X11 Unicode keysyms: 0x01000000 | codepoint
+    if (ks >= 0x01000000 && ks <= 0x0110FFFF) {
+        uint32_t cp = (uint32_t)(ks - 0x01000000);
+        return cp <= 0x10FFFF ? cp : 0;
+    }
+    // Legacy keysyms in the low range map directly to Unicode
+    if (ks >= 0x100 && ks <= 0x10FFFF) return (uint32_t)ks;
+    return 0;
+}
+
+// Not perfect, but catches obvious symbol-only fonts: a terminal face must
+// have basic Latin glyphs or it is unsafe as the primary font.
+static int face_has_basic_latin(FT_Face f) {
+    if (!f) return 0;
+    if (FT_Get_Char_Index(f, 'A') == 0) return 0;
+    if (FT_Get_Char_Index(f, 'h') == 0) return 0;
+    if (FT_Get_Char_Index(f, '0') == 0) return 0;
+    if (FT_Get_Char_Index(f, '>') == 0) return 0;
+    return 1;
+}
+
+static int kbd_x11_group(void) {
+    if (!dpy) return 0;
+    XkbStateRec st;
+    if (XkbGetState(dpy, XkbUseCoreKbd, &st) == Success) {
+        // st.group is the effective group (accounts for latches)
+        return st.group;
+    }
+    return 0;
+}
+
+// If the X event itself says this is plain ASCII, trust it over a possibly
+// stale XKB group lookup (fixes 'h' becoming another layout's symbol under
+// XWayland). Otherwise prefer the XKB-resolved base keysym.
+static KeySym kbd_choose_effective_keysym(KeySym base_ks, KeySym cur_ks) {
+    if (cur_ks == NoSymbol) return base_ks;
+    if (base_ks == NoSymbol) return cur_ks;
+    uint32_t base_cp = kbd_x11_keysym_to_codepoint(base_ks);
+    uint32_t cur_cp = kbd_x11_keysym_to_codepoint(cur_ks);
+    if (cur_cp >= 0x20 && cur_cp < 0x7f && base_cp != cur_cp) return cur_ks;
+    if (base_cp == 0 && cur_cp != 0) return cur_ks;
+    return base_ks;
+}
+
+// Shared key-encode-and-send core used by both the X11 and Wayland backends.
+// base_ks/shifted_ks are resolved keysyms, mods is the KBD_MOD_* bitfield,
+// numlock_on/text_blocked reflect the live modifier state.
+static void kbd_send_to_pty_core(KeySym base_ks, KeySym shifted_ks, KeySym cur_ks,
+                                 unsigned int mods, int numlock_on, int text_blocked,
+                                 const char *kbuf, int klen, int action) {
+    if (pty_master < 0) return;
+    const unsigned int kflags = kbd_current_flags(&live_term);
+
+    if (base_ks == NoSymbol) base_ks = cur_ks;
+
+    // With NumLock on, keypad digits are reported as normal digits (GLFW behavior)
+    KeySym eff_base = base_ks;
+    if (numlock_on && eff_base >= XK_KP_0 && eff_base <= XK_KP_9) {
+        eff_base = (KeySym)('0' + (eff_base - XK_KP_0));
+    }
+
+    KbdKeyEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.action = action;
+    ev.mods = mods;
+
+    eff_base = kbd_choose_effective_keysym(eff_base, cur_ks);
+
+    // Key identity: functional key code or text code point
+    uint32_t kfk = kbd_x11_keysym_to_functional(eff_base);
+    if (!kfk) kfk = kbd_x11_keysym_to_functional(cur_ks);
+    if (kfk) {
+        ev.key = kfk;
+    } else {
+        uint32_t cp = kbd_x11_keysym_to_codepoint(eff_base);
+        if (!cp && cur_ks != NoSymbol) cp = kbd_x11_keysym_to_codepoint(cur_ks);
+        ev.key = cp;  // may be 0: a pure text event
+    }
+
+    // Modifier keys report their own state including the event's effect
+    switch (ev.key) {
+        case KFK_LEFT_SHIFT: case KFK_RIGHT_SHIFT:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_SHIFT)
+                                                  : (mods | KBD_MOD_SHIFT);
+            break;
+        case KFK_LEFT_CONTROL: case KFK_RIGHT_CONTROL:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_CTRL)
+                                                  : (mods | KBD_MOD_CTRL);
+            break;
+        case KFK_LEFT_ALT: case KFK_RIGHT_ALT:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_ALT)
+                                                  : (mods | KBD_MOD_ALT);
+            break;
+        case KFK_LEFT_SUPER: case KFK_RIGHT_SUPER:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_SUPER)
+                                                  : (mods | KBD_MOD_SUPER);
+            break;
+        case KFK_LEFT_HYPER: case KFK_RIGHT_HYPER:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_HYPER)
+                                                  : (mods | KBD_MOD_HYPER);
+            break;
+        case KFK_LEFT_META: case KFK_RIGHT_META:
+            ev.mods = (action == KBD_ACT_RELEASE) ? (mods & ~KBD_MOD_META)
+                                                  : (mods | KBD_MOD_META);
+            break;
+        case KFK_CAPS_LOCK:
+            ev.mods = (action == KBD_ACT_RELEASE) ? mods : (mods ^ KBD_MOD_CAPS);
+            break;
+        case KFK_NUM_LOCK:
+            ev.mods = (action == KBD_ACT_RELEASE) ? mods : (mods ^ KBD_MOD_NUMLOCK);
+            break;
+        default: break;
+    }
+
+    // Associated text: only when text-producing modifiers are not held, and
+    // never for ASCII control characters (kitty rules)
+    ev.text = NULL;
+    ev.has_text = 0;
+    if (!text_blocked && klen > 0) {
+        unsigned char c0 = (unsigned char)kbuf[0];
+        if (!((c0 >= 1 && c0 <= 31) || c0 == 127)) {
+            ev.has_text = 1;
+            ev.text = kbuf;
+        }
+    }
+
+    // Shifted key for the alternates enhancement
+    if (kflags & KBD_FLAG_ALTERNATES) {
+        uint32_t sh = kbd_x11_keysym_to_codepoint(shifted_ks);
+        if (sh && sh != ev.key) ev.shifted_key = sh;
+    }
+
+    if (kflags & KBD_FLAG_SERIALS) ev.serial = kbd_next_serial();
+
+    char out[KBD_KEY_BUFFER_SIZE];
+    int n = kbd_encode_key_event(&ev, app_cursor_keys, kflags, out, (int)sizeof(out));
+    if (n == -1) {
+        if (debug_keyboard && ev.text) {
+            fprintf(stderr, "goatty: text passthrough: ");
+            for (const char *p = ev.text; *p; p++) {
+                unsigned char c = (unsigned char)*p;
+                if (isprint(c)) fprintf(stderr, "%c", c);
+                else fprintf(stderr, "\\x%02x", c);
+            }
+            fprintf(stderr, " (mods %u action %d)\n", mods, action);
+        }
+        pty_write(pty_master, ev.text, strlen(ev.text));
+    } else if (n > 0) {
+        if (debug_keyboard) {
+            fprintf(stderr, "goatty: key ");
+            for (int i = 0; i < n; i++) {
+                unsigned char c = (unsigned char)out[i];
+                if (c == 27) fputs("^[ ", stderr);
+                else if (isprint(c)) fprintf(stderr, "%c ", c);
+                else fprintf(stderr, "0x%02x ", c);
+            }
+            fprintf(stderr, "(mods %u action %d)\n", mods, action);
+        }
+        pty_write(pty_master, out, (size_t)n);
+    }
+}
+
+// X11 frontend: pull keysyms + modifiers out of the XKeyEvent and hand them
+// to the shared encoder core.
+static void kbd_x11_send_to_pty(const XKeyEvent *xev, KeySym cur_ks,
+                                const char *kbuf, int klen, int action) {
+    if (pty_master < 0) return;
+    const unsigned int raw = (unsigned int)xev->state;
+
+    unsigned int mods = 0;
+    if (raw & ShiftMask) mods |= KBD_MOD_SHIFT;
+    if (alt_mod_mask && (raw & alt_mod_mask)) mods |= KBD_MOD_ALT;
+    if (raw & ControlMask) mods |= KBD_MOD_CTRL;
+    if (super_mod_mask && (raw & super_mod_mask)) mods |= KBD_MOD_SUPER;
+    if (hyper_mod_mask && (raw & hyper_mod_mask)) mods |= KBD_MOD_HYPER;
+    if (meta_mod_mask && (raw & meta_mod_mask)) mods |= KBD_MOD_META;
+    if (raw & LockMask) mods |= KBD_MOD_CAPS;
+    if (raw & Mod2Mask) mods |= KBD_MOD_NUMLOCK;
+
+    KeySym base_ks = NoSymbol, shifted_ks = NoSymbol;
+    if (dpy) {
+        int group = kbd_x11_group();
+        base_ks = XkbKeycodeToKeysym(dpy, xev->keycode, group, 0);
+        shifted_ks = XkbKeycodeToKeysym(dpy, xev->keycode, group, 1);
+    }
+
+    int numlock_on = (raw & Mod2Mask) != 0;
+    int text_blocked = (raw & (ControlMask | alt_mod_mask | super_mod_mask |
+                               hyper_mod_mask | meta_mod_mask)) != 0;
+
+    kbd_send_to_pty_core(base_ks, shifted_ks, cur_ks, mods, numlock_on, text_blocked,
+                         kbuf, klen, action);
+}
+
+static void handle_key_common(const XKeyEvent *xev, KeySym ksym, unsigned int state,
+                              const char *kbuf, int len, int action);
+
+static void handle_key_press_event(const XKeyEvent *xev, int action) {
+    char kbuf[64];
+    KeySym ksym = NoSymbol;
+    int len = XLookupString((XKeyEvent *)xev, kbuf, sizeof(kbuf), &ksym, NULL);
+    if (len < 0) len = 0;
+    kbuf[sizeof(kbuf) - 1] = '\0';
+    handle_key_common(xev, ksym, xev->state, kbuf, len, action);
+}
+
+// Terminal-level key handling shared by the X11 and Wayland backends.
+// sym_mods is a BIND_MOD_* mask, ksym the keysym to match against. Returns 1
+// if the key was consumed (must not be forwarded to the pty). Side effects
+// that apply to any keypress (scrollback reset, selection clear) happen even
+// when 0 is returned.
+static int handle_common_key(KeySym ksym, unsigned int sym_mods, int action) {
+    (void)action;
     if (cursor_blink_enabled) {
         cursor_blink_state = 1;
         last_cursor_blink_us = get_time_us();
@@ -3129,11 +5206,12 @@ static void handle_key_press_event(KeySym ksym, unsigned int state, const char *
     if (hud_message[0] != '\0') {
         hud_message[0] = '\0';
         dirty_all = 1;
-        return;
+        return 1;
     }
 
     // Toggle Replay Mode with F1 or Ctrl+Shift+R
-    if (ksym == XK_F1 || ((state & ControlMask) && (state & ShiftMask) && (ksym == XK_R || ksym == XK_r))) {
+    if (ksym == XK_F1 || ((sym_mods & (BIND_MOD_CTRL | BIND_MOD_SHIFT)) == (BIND_MOD_CTRL | BIND_MOD_SHIFT) &&
+                          (ksym == XK_R || ksym == XK_r))) {
         replay_mode = !replay_mode;
         if (replay_mode) {
             scroll_offset = 0;
@@ -3141,7 +5219,7 @@ static void handle_key_press_event(KeySym ksym, unsigned int state, const char *
         } else {
             dirty_all = 1;
         }
-        return;
+        return 1;
     }
 
     if (replay_mode) {
@@ -3150,9 +5228,9 @@ static void handle_key_press_event(KeySym ksym, unsigned int state, const char *
             replay_mode = 0;
             dirty_all = 1;
         } else if (ksym == XK_Left || ksym == XK_h) {
-            scrub_to_chunk(replay_chunk_idx - ((state & ShiftMask) ? 10 : 1));
+            scrub_to_chunk(replay_chunk_idx - ((sym_mods & BIND_MOD_SHIFT) ? 10 : 1));
         } else if (ksym == XK_Right || ksym == XK_l) {
-            scrub_to_chunk(replay_chunk_idx + ((state & ShiftMask) ? 10 : 1));
+            scrub_to_chunk(replay_chunk_idx + ((sym_mods & BIND_MOD_SHIFT) ? 10 : 1));
         } else if (ksym == XK_Home || ksym == XK_0) {
             scrub_to_chunk(0);
         } else if (ksym == XK_End || ksym == XK_dollar) {
@@ -3160,47 +5238,56 @@ static void handle_key_press_event(KeySym ksym, unsigned int state, const char *
         } else if (ksym == XK_e) {
             export_asciinema();
         }
-        return;
+        return 1;
     }
 
     // Font Zooming via Ctrl+Plus / Ctrl+Minus / Ctrl+0
-    if (state & ControlMask) {
+    if (sym_mods & BIND_MOD_CTRL) {
         if (ksym == XK_equal || ksym == XK_plus || ksym == XK_KP_Add) {
             set_font_size(font_pt + 2);
-            return;
+            return 1;
         } else if (ksym == XK_minus || ksym == XK_underscore || ksym == XK_KP_Subtract) {
             set_font_size(font_pt - 2);
-            return;
+            return 1;
         } else if (ksym == XK_0 || ksym == XK_KP_0) {
             set_font_size(default_font_pt);
-            return;
+            return 1;
         }
     }
 
     // Configurable keybindings: Copy, Paste, etc.
-    int act = match_keybinding(state, ksym);
+    int act = match_keybinding_mods(sym_mods, ksym);
     if (act == ACTION_COPY) {
+        // copy_selection_text() covers the X11 selections and, under
+        // Wayland, the wl_data_device clipboard + primary selection.
         copy_selection_text();
-        return;
+        return 1;
     } else if (act == ACTION_PASTE) {
+#ifdef USE_WAYLAND
+        if (use_wayland) {
+            wayland_paste_clipboard();
+            return 1;
+        }
+#endif
         if (dpy && win) {
+            clipboard_fetch_mode = CLIPBOARD_FETCH_PASTE;
             XConvertSelection(dpy, atom_clipboard, atom_utf8, atom_sel_data, win, CurrentTime);
         }
-        return;
+        return 1;
     }
 
     // Scrollback navigation via Shift+PageUp / Shift+PageDown
-    if (state & ShiftMask) {
+    if (sym_mods & BIND_MOD_SHIFT) {
         if (ksym == XK_Page_Up && !live_term.is_alt_screen) {
             scroll_offset += rows / 2;
             if (scroll_offset > hist_count) scroll_offset = hist_count;
             dirty_all = 1;
-            return;
+            return 1;
         } else if (ksym == XK_Page_Down && !live_term.is_alt_screen) {
             scroll_offset -= rows / 2;
             if (scroll_offset < 0) scroll_offset = 0;
             dirty_all = 1;
-            return;
+            return 1;
         }
     }
 
@@ -3216,42 +5303,57 @@ static void handle_key_press_event(KeySym ksym, unsigned int state, const char *
         dirty_all = 1;
     }
 
-    if (ksym == XK_Return || ksym == XK_KP_Enter) {
-        if ((state & ShiftMask) && (state & Mod1Mask)) {
-            pty_write(pty_master, "\x1b[13;4u", 7);
-        } else if (state & ShiftMask) {
-            pty_write(pty_master, "\x1b[13;2u", 7);
-        } else if (state & Mod1Mask) {
-            pty_write(pty_master, "\x1b\r", 2);
-        } else {
-            pty_write(pty_master, "\r", 1);
-        }
-    } else if (ksym == XK_BackSpace || (len == 1 && (unsigned char)kbuf[0] == 0x08)) {
-        pty_write(pty_master, "\x7f", 1);
-    } else if (ksym == XK_Delete) {
-        pty_write(pty_master, "\x1b[3~", 4);
-    } else if (ksym == XK_Insert) {
-        pty_write(pty_master, "\x1b[2~", 4);
-    } else if (ksym == XK_Home) {
-        pty_write(pty_master, app_cursor_keys ? "\x1bOH" : "\x1b[H", 3);
-    } else if (ksym == XK_End) {
-        pty_write(pty_master, app_cursor_keys ? "\x1bOF" : "\x1b[F", 3);
-    } else if (ksym == XK_Page_Up || ksym == XK_Prior) {
-        pty_write(pty_master, "\x1b[5~", 4);
-    } else if (ksym == XK_Page_Down || ksym == XK_Next) {
-        pty_write(pty_master, "\x1b[6~", 4);
-    } else if (len > 0) {
-        pty_write(pty_master, kbuf, len);
-    } else {
-        if (ksym == XK_Up) pty_write(pty_master, app_cursor_keys ? "\x1bOA" : "\x1b[A", 3);
-        else if (ksym == XK_Down) pty_write(pty_master, app_cursor_keys ? "\x1bOB" : "\x1b[B", 3);
-        else if (ksym == XK_Right) pty_write(pty_master, app_cursor_keys ? "\x1bOC" : "\x1b[C", 3);
-        else if (ksym == XK_Left) pty_write(pty_master, app_cursor_keys ? "\x1bOD" : "\x1b[D", 3);
-    }
+    return 0;
 }
+
+static void handle_key_common(const XKeyEvent *xev, KeySym ksym, unsigned int state,
+                              const char *kbuf, int len, int action) {
+    if (is_modifier_keysym(ksym)) {
+        // Modifier keys only reach the pty in all-keys reporting mode
+        if (kbd_current_flags(&live_term) & KBD_FLAG_ALL_KEYS) {
+            kbd_x11_send_to_pty(xev, ksym, kbuf, len, action);
+        }
+        return;
+    }
+
+    if (handle_common_key(ksym, state_to_sym_mods(CLEAN_MASK(state)), action)) return;
+
+    // DECARM: discard auto-repeat events when auto-repeat mode is off
+    if (action == KBD_ACT_REPEAT && !decarm_mode) return;
+
+    kbd_x11_send_to_pty(xev, ksym, kbuf, len, action);
+}
+
+static void handle_key_release_event(const XKeyEvent *xev) {
+    if (replay_mode || hud_message[0] != '\0') return;
+    const unsigned int kflags = kbd_current_flags(&live_term);
+    if (!(kflags & KBD_FLAG_EVENT_TYPES)) return;
+
+    char kbuf[64];
+    KeySym ksym = NoSymbol;
+    int len = XLookupString((XKeyEvent *)xev, kbuf, sizeof(kbuf), &ksym, NULL);
+    if (len < 0) len = 0;
+    kbuf[sizeof(kbuf) - 1] = '\0';
+
+    if (is_modifier_keysym(ksym)) {
+        if (kflags & KBD_FLAG_ALL_KEYS) {
+            kbd_x11_send_to_pty(xev, ksym, kbuf, len, KBD_ACT_RELEASE);
+        }
+        return;
+    }
+    kbd_x11_send_to_pty(xev, ksym, kbuf, len, KBD_ACT_RELEASE);
+}
+
+
+#ifdef USE_WAYLAND
+static void wayland_free_clipboard(void);
+#endif
 
 static void cleanup_resources(pid_t child_pid) {
     destroy_framebuffer();
+#ifdef USE_WAYLAND
+    wayland_free_clipboard();
+#endif
     if (dpy) {
         if (gc) { XFreeGC(dpy, gc); gc = None; }
         if (win) { XDestroyWindow(dpy, win); win = None; }
@@ -3267,7 +5369,7 @@ static void cleanup_resources(pid_t child_pid) {
         waitpid(child_pid, NULL, 0);
     }
 
-    for (int i = 0; i < MAX_HIST_LINES; i++) {
+    for (int i = 0; i < hist_max; i++) {
         if (history[i]) { free(history[i]); history[i] = NULL; }
     }
     for (int i = 0; i < MAX_FLIGHT_CHUNKS; i++) {
@@ -3277,9 +5379,13 @@ static void cleanup_resources(pid_t child_pid) {
     free(live_term.alt_grid); live_term.alt_grid = NULL;
     free(replay_term.primary_grid); replay_term.primary_grid = NULL;
     free(replay_term.alt_grid); replay_term.alt_grid = NULL;
-    free(dirty); dirty = NULL;
+    free(dirty); dirty = NULL; dirty_cap = 0;
     free(sel_text); sel_text = NULL;
+    free(live_term.osc_buf); live_term.osc_buf = NULL;
+    free(replay_term.osc_buf); replay_term.osc_buf = NULL;
     clear_glyph_cache();
+    clear_shaped_cache();
+    if (hb_font) { hb_font_destroy(hb_font); hb_font = NULL; }
     for (int i = 0; i < num_fallback_faces; i++) {
         if (fallback_faces[i]) {
             FT_Done_Face(fallback_faces[i]);
@@ -3287,14 +5393,1343 @@ static void cleanup_resources(pid_t child_pid) {
         }
     }
     num_fallback_faces = 0;
+    if (ft_face_bold) { FT_Done_Face(ft_face_bold); ft_face_bold = NULL; }
     if (ft_face) { FT_Done_Face(ft_face); ft_face = NULL; }
     if (ft_lib) { FT_Done_FreeType(ft_lib); ft_lib = NULL; }
+    if (fc_inited) { FcFini(); fc_inited = 0; }
 }
+
+// --- Click-to-move-cursor at shell prompt (kitty's mousemap 'prompt' action) ---
+
+// Port of kitty's screen_cursor_at_a_shell_prompt: scan upward from the
+// cursor; an OUTPUT_START above the cursor means we are in command output,
+// a PROMPT_START means the cursor sits at an interactive prompt.
+static int cursor_at_a_shell_prompt(void) {
+    if (live_term.is_alt_screen || !live_term.cursor_visible || !live_term.prompt_kind) return -1;
+    for (int y = live_term.cursor_y + 1; y-- > 0;) {
+        switch (live_term.prompt_kind[y]) {
+            case PK_OUTPUT_START: return -1;
+            case PK_PROMPT_START:
+            case PK_SECONDARY_PROMPT: return y;
+            break;
+            default: break;
+        }
+    }
+    return -1;
+}
+
+// Count the arrow-key presses needed to move the shell's cursor from the
+// click position to the terminal cursor (kitty's
+// screen_fake_move_cursor_to_position counting rules). Returns the count;
+// *key_right is set to 1 for RIGHT, 0 for LEFT.
+static int count_arrow_presses(int click_x, int click_y, int *key_right) {
+    int a_x = click_x, a_y = click_y;
+    int b_x = live_term.cursor_x, b_y = live_term.cursor_y;
+    int from_x, from_y, to_x, to_y;
+    // Click before the cursor: back up with LEFT presses (wrapping across
+    // lines like the shell's line editor does); after: forward with RIGHT.
+    if (a_y < b_y || (a_y == b_y && a_x < b_x)) {
+        from_x = a_x; from_y = a_y; to_x = b_x; to_y = b_y;
+        *key_right = 0;
+    } else {
+        from_x = b_x; from_y = b_y; to_x = a_x; to_y = a_y;
+        *key_right = 1;
+    }
+    int count = 0;
+    for (int y = from_y, x = from_x; y <= to_y && y < live_term.rows; y++) {
+        int x_limit = (y == to_y) ? to_x : live_term.cols;
+        if (x_limit > live_term.cols) x_limit = live_term.cols;
+        int found_non_empty = 0;
+        while (x < x_limit) {
+            Cell c = get_cell(y, x);
+            if (c.codepoint == 0) {
+                // Leading empty cells are skipped; once text has been found,
+                // the first empty cell ends the line's count (zsh right-prompt
+                // gap, fish multiline leading empties)
+                if (!found_non_empty) { x++; continue; }
+                count += 1;
+                break;
+            }
+            found_non_empty = 1;
+            x += (c.flags & FLAG_WIDE) ? 2 : 1;
+            count += 1;  // one arrow press even across a double-width char
+        }
+        if (!found_non_empty) count += 1;  // blank line
+        x = 0;
+    }
+    // Safety valve: a huge count means a click into blank space or stale
+    // prompt marks — do not flood the child
+    if (count > 4096) return 0;
+    return count;
+}
+
+static void fake_move_cursor_to_position(int click_x, int click_y) {
+    int key_right = 0;
+    int count = count_arrow_presses(click_x, click_y, &key_right);
+    if (count <= 0 || pty_master < 0) return;
+    if (prompt_special_keys) {
+        // The shell integration binds these exactly (fish: forward-char /
+        // backward-char without autocompletion side effects)
+        const char *seq = key_right ? "\x1b[1u" : "\x1b[1;1u";
+        size_t len = key_right ? 4 : 6;
+        for (int i = 0; i < count; i++) pty_write(pty_master, seq, len);
+    } else {
+        // Encode LEFT/RIGHT through the keyboard protocol so apps that
+        // opted into CSI-u get the right bytes
+        KbdKeyEvent ev = {0};
+        ev.key = key_right ? KFK_RIGHT : KFK_LEFT;
+        ev.action = KBD_ACT_PRESS;
+        char out[64];
+        int n = kbd_encode_key_event(&ev, 0, kbd_current_flags(&live_term), out, (int)sizeof(out));
+        for (int i = 0; i < count && n > 0; i++) pty_write(pty_master, out, (size_t)n);
+    }
+}
+
+// The full kitty mousemap 'prompt' action: only at a shell prompt, and never
+// right after focusing the window (click-to-focus-then-type interference,
+// kitty issue #4128).
+static void move_cursor_to_click(int c, int r) {
+    uint64_t now = get_time_us();
+    if (last_focus_us && now - last_focus_us < 750000ULL) return;
+    int prompt_y = cursor_at_a_shell_prompt();
+    if (prompt_y < 0) return;
+    // Only clicks within the prompt area may synthesize cursor movement
+    if (r < prompt_y || r > live_term.cursor_y) return;
+    if (prompt_supports_click_events) {
+        // Synthetic SGR mouse press at the click position; the shell
+        // integration handles it directly
+        int cy = prompt_relative_click ? (r - prompt_y) : r;
+        char mbuf[64];
+        int mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<0;%d;%dM", c + 1, cy + 1);
+        if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
+        return;
+    }
+    fake_move_cursor_to_position(c, r);
+}
+
+#ifdef USE_WAYLAND
+// ===================== Native Wayland backend =====================
+// Reuses the terminal core, render_frame (pixels[]), and the shared keyboard
+// encoder (kbd_send_to_pty_core). Selected at runtime when WAYLAND_DISPLAY is
+// set; the X11 path is untouched otherwise.
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include <xkbcommon/xkbcommon-names.h>
+#include "xdg-shell.h"
+#ifdef HAVE_PRIMARY_SELECTION
+#include "primary-selection-unstable-v1.h"
+#endif
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/memfd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+static struct wl_display    *wl_dpy        = NULL;
+static struct wl_registry   *wl_registry   = NULL;
+static struct wl_compositor *wl_compositor = NULL;
+static struct wl_shm        *wl_shm        = NULL;
+static struct xdg_wm_base   *xdg_wm_base   = NULL;
+static struct wl_surface    *wl_surf       = NULL;
+static struct xdg_surface   *xdg_surf      = NULL;
+static struct xdg_toplevel  *xdg_top       = NULL;
+static struct wl_seat       *wl_seat       = NULL;
+static struct wl_keyboard   *wl_kb         = NULL;
+static struct wl_pointer    *wl_ptr        = NULL;
+
+// Wayland clipboard support
+static struct wl_data_device_manager *wl_data_device_mgr = NULL;
+static struct wl_data_device         *wl_data_dev        = NULL;
+static struct wl_data_source         *wl_clip_src        = NULL;
+static struct wl_data_offer          *wl_clip_offer      = NULL;
+static char                          *wl_clip_text       = NULL;
+static size_t                         wl_clip_text_len   = 0;
+static uint32_t                       wl_last_serial     = 0;  // last pointer/key serial, for set_selection
+static int                            wl_offer_has_text  = 0;  // current clipboard offer provides text/plain
+
+// Clipboard paste receive state (one paste in flight at a time)
+static int   wl_paste_fd       = -1;  // read end of the receive pipe, >= 0 while pasting
+static int   wl_paste_done     = 0;   // EOF reached; finish once the remainder is flushed
+static int   wl_paste_bracket  = 0;   // \x1b[200~ sent; \x1b[201~ must close the paste
+static char *wl_paste_buf      = NULL;  // bytes read but not yet written to the pty
+static size_t wl_paste_buf_len = 0;
+static size_t wl_paste_buf_cap = 0;
+
+#ifdef HAVE_PRIMARY_SELECTION
+// zwp_primary_selection: middle-click PRIMARY selection on Wayland
+static struct zwp_primary_selection_device_manager_v1 *wl_prim_mgr = NULL;
+static struct zwp_primary_selection_device_v1         *wl_prim_dev = NULL;
+static struct zwp_primary_selection_offer_v1          *wl_prim_offer = NULL;
+static struct zwp_primary_selection_source_v1         *wl_prim_src = NULL;
+static char                                          *wl_prim_text = NULL;
+static size_t                                         wl_prim_text_len = 0;
+static int                                            wl_prim_has_text = 0;
+#endif
+
+static int wl_have_size = 0;
+static int wl_running = 1;
+static int wl_seat_caps = 0;
+static int debug_wl = 0;          // GOATTY_DEBUG_WAYLAND
+
+// shm presentation buffer (double-buffered via release tracking)
+static int  wl_shm_fd = -1;
+static struct wl_shm_pool *wl_pool = NULL;
+static struct wl_buffer *wl_buf = NULL;
+static uint32_t *wl_buf_map = NULL;
+static int wl_buf_w = 0, wl_buf_h = 0, wl_buf_stride = 0;
+static int wl_buf_released = 1;
+
+// xkbcommon keyboard state
+static struct xkb_context *xkb_ctx = NULL;
+static struct xkb_keymap  *xkb_map = NULL;
+static struct xkb_state   *xkb_state = NULL;
+static unsigned char wl_key_down[256];
+static int32_t wl_key_repeat_rate = 0;   // repeats per second (from compositor)
+static int32_t wl_key_repeat_delay = 250; // ms before repeats start
+static uint32_t wl_repeat_key = 0;       // key being repeated (0 = none)
+static uint64_t wl_repeat_next_us = 0;   // next repeat timestamp
+
+// pointer state
+static double wl_ptr_fx = 0, wl_ptr_fy = 0;
+static int wl_btn_mask = 0;   // bit0=left bit1=mid bit2=right
+// scroll-wheel state: source/discrete classify axis events (GLFW model);
+// wl_scroll_pending accumulates sub-cell touchpad scroll distance in pixels.
+static int wl_axis_source = 0, wl_axis_discrete = 0;
+static double wl_scroll_pending = 0;
+
+static int wl_memfd(const char *name) {
+#ifdef __NR_memfd_create
+    return (int)syscall(__NR_memfd_create, name, MFD_CLOEXEC);
+#else
+    (void)name;
+    return -1;
+#endif
+}
+
+// ---- forward declarations of Wayland callbacks ----
+static void wl_registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version);
+static void wl_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name);
+static void xdg_wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial);
+static void xdg_surface_configure(void *data, struct xdg_surface *surf, uint32_t serial);
+static void xdg_toplevel_configure(void *data, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *states);
+static void xdg_toplevel_close(void *data, struct xdg_toplevel *top);
+static void wl_seat_capability(void *data, struct wl_seat *seat, uint32_t caps);
+static void wl_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size);
+static void wl_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
+static void wl_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t loc, uint32_t group);
+static void wl_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf, struct wl_array *keys);
+static void wl_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf);
+static void wl_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf, wl_fixed_t sx, wl_fixed_t sy);
+static void wl_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf);
+static void wl_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy);
+static void wl_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time, uint32_t button, uint32_t state);
+static void wl_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value);
+static void wl_buf_release(void *data, struct wl_buffer *buf);
+static void wayland_alloc_buffer(void);
+static void wayland_free_buffer(void);
+static void wayland_handle_key(uint32_t keycode, uint32_t key_state, uint32_t time_ms);
+static void wayland_mouse_button(int button, int px, int py, unsigned int xmods, uint64_t click_ms);
+
+// No-op listeners for events goatty does not act on. wayland-client aborts
+// if a listener slot for an event active at the bound interface version is
+// NULL, so every event of every interface we listen to needs a function.
+static void wl_seat_name_cb(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+static void wl_kb_repeat_info_cb(void *data, struct wl_keyboard *kb, int32_t rate, int32_t delay) {
+    (void)data; (void)kb;
+    // Store repeat rate/delay for synthetic repeat generation (kitty approach)
+    // If compositor doesn't send REPEATED events, we generate them ourselves
+    wl_key_repeat_rate = rate;
+    wl_key_repeat_delay = delay;
+}
+static void wl_ptr_frame_cb(void *data, struct wl_pointer *ptr) {
+    (void)data; (void)ptr;
+}
+static void wl_ptr_axis_source_cb(void *data, struct wl_pointer *ptr, uint32_t src) {
+    (void)data; (void)ptr;
+    wl_axis_source = src;
+}
+static void wl_ptr_axis_stop_cb(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis) {
+    (void)data; (void)ptr; (void)time; (void)axis;
+}
+static void wl_ptr_axis_discrete_cb(void *data, struct wl_pointer *ptr, uint32_t axis, int32_t discrete) {
+    (void)data; (void)ptr; (void)axis;
+    wl_axis_discrete = discrete;
+}
+static void wl_ptr_axis_rel_dir_cb(void *data, struct wl_pointer *ptr, uint32_t axis, uint32_t direction) {
+    (void)data; (void)ptr; (void)axis; (void)direction;
+}
+static void wl_ptr_warp_cb(void *data, struct wl_pointer *ptr, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)data; (void)ptr; (void)sx; (void)sy;
+}
+static void xdg_top_configure_bounds_cb(void *data, struct xdg_toplevel *top, int32_t w, int32_t h) {
+    (void)data; (void)top; (void)w; (void)h;
+}
+static void xdg_top_wm_capabilities_cb(void *data, struct xdg_toplevel *top, struct wl_array *caps) {
+    (void)data; (void)top; (void)caps;
+}
+
+// ---- listener structs ----
+static struct wl_registry_listener wl_registry_listeners = {
+    .global = wl_registry_global,
+    .global_remove = wl_registry_global_remove,
+};
+static struct xdg_wm_base_listener xdg_wm_base_listeners = { .ping = xdg_wm_base_ping };
+static struct xdg_surface_listener xdg_surface_listeners = { .configure = xdg_surface_configure };
+static struct xdg_toplevel_listener xdg_toplevel_listeners = {
+    .configure = xdg_toplevel_configure,
+    .close = xdg_toplevel_close,
+    .configure_bounds = xdg_top_configure_bounds_cb,
+    .wm_capabilities = xdg_top_wm_capabilities_cb,
+};
+static struct wl_seat_listener wl_seat_listeners = {
+    .capabilities = wl_seat_capability,
+    .name = wl_seat_name_cb,
+};
+static struct wl_keyboard_listener wl_kb_listeners = {
+    .keymap = wl_kb_keymap, .key = wl_kb_key, .modifiers = wl_kb_modifiers,
+    .enter = wl_kb_enter, .leave = wl_kb_leave,
+    .repeat_info = wl_kb_repeat_info_cb,
+};
+static struct wl_pointer_listener wl_ptr_listeners = {
+    .enter = wl_ptr_enter, .leave = wl_ptr_leave, .motion = wl_ptr_motion,
+    .button = wl_ptr_button, .axis = wl_ptr_axis,
+    .frame = wl_ptr_frame_cb,
+    .axis_source = wl_ptr_axis_source_cb,
+    .axis_stop = wl_ptr_axis_stop_cb,
+    .axis_discrete = wl_ptr_axis_discrete_cb,
+    .axis_relative_direction = wl_ptr_axis_rel_dir_cb,
+    .warp = wl_ptr_warp_cb,
+};
+static struct wl_buffer_listener wl_buf_listeners = { .release = wl_buf_release };
+
+// ---- Wayland clipboard callbacks ----
+static void wl_data_source_target(void *data, struct wl_data_source *src, const char *mime) {
+    (void)data; (void)src; (void)mime;
+    // We only support text/plain
+}
+
+static void wl_data_source_send(void *data, struct wl_data_source *src, const char *mime, int32_t fd) {
+    (void)data; (void)src;
+    if (strcmp(mime, "text/plain") != 0 || !wl_clip_text) {
+        close(fd);
+        return;
+    }
+    // Send the clipboard text
+    ssize_t written = write(fd, wl_clip_text, wl_clip_text_len);
+    (void)written;
+    close(fd);
+}
+
+static void wl_data_source_cancelled_cb(void *data, struct wl_data_source *src) {
+    (void)data; (void)src;
+    if (wl_clip_src) {
+        wl_data_source_destroy(wl_clip_src);
+        wl_clip_src = NULL;
+    }
+}
+
+static void wl_data_source_dnd_drop(void *data, struct wl_data_source *src) {
+    (void)data; (void)src;
+}
+
+static struct wl_data_source_listener wl_data_source_listeners = {
+    .target = wl_data_source_target,
+    .send = wl_data_source_send,
+    .cancelled = wl_data_source_cancelled_cb,
+    .dnd_drop_performed = wl_data_source_dnd_drop,
+};
+
+// ---- clipboard offer tracking -------------------------------------------------
+// The .offer event of a wl_data_offer announces each mime type it provides.
+// Hyprland announces them right after the data_offer event — i.e. before the
+// selection event that confirms the offer — so the listener is attached in
+// data_offer_cb and announcements racing ahead of the selection are parked in
+// wl_mime_pending_offer.
+static struct wl_data_offer *wl_mime_pending_offer = NULL;  // announced text/plain early
+static struct wl_data_offer *wl_mime_listened = NULL;       // offer the mime listener is on
+
+static void wl_data_offer_mime_cb(void *data, struct wl_data_offer *offer, const char *mime) {
+    (void)data;
+    if (strcmp(mime, "text/plain") != 0) return;
+    if (offer == wl_clip_offer) {
+        wl_offer_has_text = 1;
+    } else {
+        wl_mime_pending_offer = offer;
+    }
+}
+static void wl_data_offer_action_cb(void *data, struct wl_data_offer *offer, uint32_t serial) {
+    (void)data; (void)offer; (void)serial;
+}
+static void wl_data_offer_source_actions_cb(void *data, struct wl_data_offer *offer, uint32_t actions) {
+    (void)data; (void)offer; (void)actions;
+}
+static struct wl_data_offer_listener wl_data_offer_listeners = {
+    .offer = wl_data_offer_mime_cb,
+    .action = wl_data_offer_action_cb,
+    .source_actions = wl_data_offer_source_actions_cb,
+};
+
+static void wl_data_offer_attach_listener(struct wl_data_offer *offer) {
+    if (offer && offer != wl_mime_listened) {
+        wl_data_offer_add_listener(offer, &wl_data_offer_listeners, NULL);
+        wl_mime_listened = offer;
+    }
+}
+
+// Hyprland delivers the clipboard offer through data_offer AND selection (the
+// same object); mime announcements may arrive in between. data_offer_cb only
+// arms the mime listener — selection_cb owns the offer.
+static void wl_data_device_data_offer_cb(void *data, struct wl_data_device *dev, struct wl_data_offer *offer) {
+    (void)data; (void)dev;
+    wl_data_offer_attach_listener(offer);
+}
+static void wl_data_device_enter_cb(void *data, struct wl_data_device *dev, uint32_t serial, struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *offer) {
+    (void)data; (void)dev; (void)serial; (void)surface; (void)x; (void)y; (void)offer;
+}
+static void wl_data_device_leave_cb(void *data, struct wl_data_device *dev) { (void)data; (void)dev; }
+static void wl_data_device_motion_cb(void *data, struct wl_data_device *dev, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+    (void)data; (void)dev; (void)time; (void)x; (void)y;
+}
+static void wl_data_device_drop_cb(void *data, struct wl_data_device *dev) { (void)data; (void)dev; }
+// selection fires when the clipboard changes — and once, with the current
+// state, when the data device is bound. This is the paste source.
+// Guard against the same offer object being re-announced: destroying and
+// re-storing it would leave a dangling proxy (and re-add a listener to a
+// destroyed object), corrupting libwayland's state.
+static void wl_data_device_selection_cb(void *data, struct wl_data_device *dev, struct wl_data_offer *offer) {
+    (void)data; (void)dev;
+    if (wl_clip_offer == offer) return;
+    if (wl_clip_offer) {
+        wl_data_offer_destroy(wl_clip_offer);
+        if (wl_clip_offer == wl_mime_listened) wl_mime_listened = NULL;
+    }
+    wl_clip_offer = offer;
+    wl_offer_has_text = 0;
+    if (offer) {
+        wl_data_offer_attach_listener(offer);
+        // mime announcements raced ahead of this event (Hyprland)
+        if (offer == wl_mime_pending_offer) wl_offer_has_text = 1;
+    }
+    wl_mime_pending_offer = NULL;
+}
+static struct wl_data_device_listener wl_data_device_listeners = {
+    .data_offer = wl_data_device_data_offer_cb,
+    .enter = wl_data_device_enter_cb,
+    .leave = wl_data_device_leave_cb,
+    .motion = wl_data_device_motion_cb,
+    .drop = wl_data_device_drop_cb,
+    .selection = wl_data_device_selection_cb,
+};
+
+// ---- clipboard paste receive ---------------------------------------------------
+static void wl_paste_finish(void) {
+    if (wl_paste_bracket) {
+        pty_write(pty_master, "\x1b[201~", 6);
+        wl_paste_bracket = 0;
+    }
+    if (wl_paste_fd >= 0) { close(wl_paste_fd); wl_paste_fd = -1; }
+    wl_paste_done = 0;
+}
+
+// Push buffered paste bytes into the pty; retries while the pty is full.
+static void wl_paste_flush(void) {
+    while (wl_paste_buf_len > 0) {
+        ssize_t w = write(pty_master, wl_paste_buf, wl_paste_buf_len);
+        if (w > 0) {
+            memmove(wl_paste_buf, wl_paste_buf + w, wl_paste_buf_len - (size_t)w);
+            wl_paste_buf_len -= (size_t)w;
+            continue;
+        }
+        break;  // EAGAIN/error: keep the remainder for the next loop pass
+    }
+    if (wl_paste_buf_len == 0 && wl_paste_done) wl_paste_finish();
+}
+
+static void wl_paste_read(void) {
+    if (wl_paste_fd < 0) return;
+    char buf[16384];
+    ssize_t n = read(wl_paste_fd, buf, sizeof(buf));
+    if (n > 0) {
+        if (wl_paste_buf_len + (size_t)n > wl_paste_buf_cap) {
+            size_t nc = wl_paste_buf_cap ? wl_paste_buf_cap : 65536;
+            while (nc < wl_paste_buf_len + (size_t)n) nc *= 2;
+            char *nb = realloc(wl_paste_buf, nc);
+            if (!nb) { wl_paste_done = 1; wl_paste_flush(); return; }
+            wl_paste_buf = nb;
+            wl_paste_buf_cap = nc;
+        }
+        memcpy(wl_paste_buf + wl_paste_buf_len, buf, (size_t)n);
+        wl_paste_buf_len += (size_t)n;
+        wl_paste_flush();
+    } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+        wl_paste_done = 1;
+        wl_paste_flush();
+    }
+}
+
+// Ask an offer to send us its text/plain content over a pipe; the pipe fd is
+// polled in the main loop until EOF.
+static void wl_paste_begin(void *offer_src, void (*receive)(void *, const char *, int32_t)) {
+    int fds[2];
+    if (pipe(fds) != 0) return;
+    int fl = fcntl(fds[0], F_GETFL);
+    if (fl >= 0) fcntl(fds[0], F_SETFL, fl | O_NONBLOCK);
+    receive(offer_src, "text/plain", fds[1]);
+    close(fds[1]);  // keep only the read end; EOF arrives when the source closes
+    wl_paste_fd = fds[0];
+    wl_paste_done = 0;
+    if (bracketed_paste) {
+        pty_write(pty_master, "\x1b[200~", 6);
+        wl_paste_bracket = 1;
+    }
+    if (wl_dpy) wl_display_flush(wl_dpy);
+}
+
+static void wl_data_offer_receive_cb(struct wl_data_offer *offer, const char *mime, int32_t fd) {
+    wl_data_offer_receive(offer, mime, fd);
+}
+
+static void wayland_paste_clipboard(void) {
+    if (wl_paste_fd >= 0) return;  // already pasting
+    if (!wl_clip_offer || !wl_offer_has_text) return;
+    wl_paste_begin(wl_clip_offer, (void (*)(void *, const char *, int32_t))wl_data_offer_receive_cb);
+}
+
+#ifdef HAVE_PRIMARY_SELECTION
+// ---- primary selection (zwp_primary_selection) ---------------------------------
+static void wl_prim_source_send(void *data, struct zwp_primary_selection_source_v1 *src, const char *mime, int32_t fd) {
+    (void)data; (void)src;
+    if (strcmp(mime, "text/plain") != 0 || !wl_prim_text) {
+        if (fd >= 0) close(fd);
+        return;
+    }
+    ssize_t written = write(fd, wl_prim_text, wl_prim_text_len);
+    (void)written;
+    close(fd);
+}
+static void wl_prim_source_cancelled(void *data, struct zwp_primary_selection_source_v1 *src) {
+    (void)data; (void)src;
+    if (wl_prim_src) {
+        zwp_primary_selection_source_v1_destroy(wl_prim_src);
+        wl_prim_src = NULL;
+    }
+}
+static struct zwp_primary_selection_source_v1_listener wl_prim_source_listeners = {
+    .send = wl_prim_source_send,
+    .cancelled = wl_prim_source_cancelled,
+};
+
+static void wl_prim_offer_mime_cb(void *data, struct zwp_primary_selection_offer_v1 *offer, const char *mime) {
+    (void)data; (void)offer;
+    if (strcmp(mime, "text/plain") == 0) wl_prim_has_text = 1;
+}
+static struct zwp_primary_selection_offer_v1_listener wl_prim_offer_listeners = {
+    .offer = wl_prim_offer_mime_cb,
+};
+
+static void wl_prim_offer_reset(void) {
+    if (wl_prim_offer) {
+        zwp_primary_selection_offer_v1_destroy(wl_prim_offer);
+        wl_prim_offer = NULL;
+    }
+    wl_prim_has_text = 0;
+}
+
+// data_offer introduces the new primary-selection offer (mime .offer events
+// follow). Mirrors foot: the offer is stored HERE.
+static void wl_prim_device_data_offer_cb(void *data, struct zwp_primary_selection_device_v1 *dev, struct zwp_primary_selection_offer_v1 *offer) {
+    (void)data; (void)dev;
+    wl_prim_offer_reset();
+    wl_prim_offer = offer;
+    if (offer) zwp_primary_selection_offer_v1_add_listener(offer, &wl_prim_offer_listeners, NULL);
+}
+
+// selection confirms the offer introduced by data_offer — the SAME object —
+// or carries NULL when the primary selection was cleared. It must never
+// destroy/re-store the offer again (that was a use-after-free).
+static void wl_prim_device_selection_cb(void *data, struct zwp_primary_selection_device_v1 *dev, struct zwp_primary_selection_offer_v1 *offer) {
+    (void)data; (void)dev;
+    if (offer == NULL)
+        wl_prim_offer_reset();
+}
+static struct zwp_primary_selection_device_v1_listener wl_prim_dev_listeners = {
+    .data_offer = wl_prim_device_data_offer_cb,
+    .selection = wl_prim_device_selection_cb,
+};
+
+static void wl_prim_offer_receive_cb(struct zwp_primary_selection_offer_v1 *offer, const char *mime, int32_t fd) {
+    zwp_primary_selection_offer_v1_receive(offer, mime, fd);
+}
+
+// Middle-click paste: prefer PRIMARY, fall back to the clipboard when the
+// compositor does not implement zwp_primary_selection.
+static void wayland_paste_primary_or_clipboard(void) {
+    if (wl_paste_fd >= 0) return;
+#ifdef HAVE_PRIMARY_SELECTION
+    if (wl_prim_offer && wl_prim_has_text) {
+        wl_paste_begin(wl_prim_offer, (void (*)(void *, const char *, int32_t))wl_prim_offer_receive_cb);
+        return;
+    }
+#endif
+    wayland_paste_clipboard();
+}
+
+static void wayland_copy_primary(void) {
+#ifdef HAVE_PRIMARY_SELECTION
+    if (!wl_prim_dev || !sel_text) return;
+    if (wl_prim_src) {
+        zwp_primary_selection_source_v1_destroy(wl_prim_src);
+        wl_prim_src = NULL;
+    }
+    free(wl_prim_text);
+    wl_prim_text = NULL;
+    wl_prim_text_len = 0;
+    wl_prim_src = zwp_primary_selection_device_manager_v1_create_source(wl_prim_mgr);
+    if (!wl_prim_src) return;
+    zwp_primary_selection_source_v1_add_listener(wl_prim_src, &wl_prim_source_listeners, NULL);
+    zwp_primary_selection_source_v1_offer(wl_prim_src, "text/plain");
+    wl_prim_text = strdup(sel_text);
+    wl_prim_text_len = sel_text ? strlen(sel_text) : 0;
+    zwp_primary_selection_device_v1_set_selection(wl_prim_dev, wl_prim_src, wl_last_serial);
+#endif
+}
+#else
+static void wayland_copy_primary(void) {}
+static void wayland_paste_primary_or_clipboard(void) { wayland_paste_clipboard(); }
+#endif
+
+// Wayland clipboard copy: set the current selection as the clipboard
+static void wayland_copy_selection(void) {
+    if (!wl_data_dev || !sel_text) return;
+
+    // Destroy previous source if any
+    if (wl_clip_src) {
+        wl_data_source_destroy(wl_clip_src);
+        wl_clip_src = NULL;
+    }
+    // Free previous clipboard text
+    free(wl_clip_text);
+    wl_clip_text = NULL;
+    wl_clip_text_len = 0;
+
+    // Create new data source
+    wl_clip_src = wl_data_device_manager_create_data_source(wl_data_device_mgr);
+    if (wl_clip_src) {
+        wl_data_source_add_listener(wl_clip_src, &wl_data_source_listeners, NULL);
+        wl_data_source_offer(wl_clip_src, "text/plain");
+        // Store the text for the send callback
+        wl_clip_text = strdup(sel_text);
+        wl_clip_text_len = sel_text ? strlen(sel_text) : 0;
+        // Set as clipboard selection
+        wl_data_device_set_selection(wl_data_dev, wl_clip_src, wl_last_serial);
+    }
+}
+
+// Release all clipboard/paste resources (called from cleanup_resources).
+static void wayland_free_clipboard(void) {
+    if (wl_paste_fd >= 0) { close(wl_paste_fd); wl_paste_fd = -1; }
+    free(wl_paste_buf); wl_paste_buf = NULL;
+    wl_paste_buf_len = wl_paste_buf_cap = 0;
+    wl_paste_bracket = 0;
+    if (wl_clip_offer) { wl_data_offer_destroy(wl_clip_offer); wl_clip_offer = NULL; }
+    wl_mime_pending_offer = NULL;
+    wl_mime_listened = NULL;
+    if (wl_clip_src) { wl_data_source_destroy(wl_clip_src); wl_clip_src = NULL; }
+    free(wl_clip_text); wl_clip_text = NULL;
+#ifdef HAVE_PRIMARY_SELECTION
+    if (wl_prim_offer) { zwp_primary_selection_offer_v1_destroy(wl_prim_offer); wl_prim_offer = NULL; }
+    if (wl_prim_src) { zwp_primary_selection_source_v1_destroy(wl_prim_src); wl_prim_src = NULL; }
+    free(wl_prim_text); wl_prim_text = NULL;
+#endif
+}
+
+// ---- registry / xdg / seat callbacks ----
+static void wl_registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t version) {
+    (void)data;
+    if (strcmp(iface, wl_compositor_interface.name) == 0) {
+        wl_compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+    } else if (strcmp(iface, wl_shm_interface.name) == 0) {
+        wl_shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
+    } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
+        xdg_wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
+        xdg_wm_base_add_listener(xdg_wm_base, &xdg_wm_base_listeners, NULL);
+    } else if (strcmp(iface, wl_seat_interface.name) == 0) {
+        wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        wl_seat_add_listener(wl_seat, &wl_seat_listeners, NULL);
+    } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
+        wl_data_device_mgr = wl_registry_bind(reg, name, &wl_data_device_manager_interface, version < 3 ? version : 3);
+        // If the seat is already available, create the data device now. (The seat
+        // capability handler also creates it; this covers the case where the
+        // manager is advertised after the seat capabilities were already set.)
+        if (wl_data_device_mgr && wl_seat && !wl_data_dev) {
+            wl_data_dev = wl_data_device_manager_get_data_device(wl_data_device_mgr, wl_seat);
+            if (wl_data_dev) wl_data_device_add_listener(wl_data_dev, &wl_data_device_listeners, NULL);
+        }
+#ifdef HAVE_PRIMARY_SELECTION
+    } else if (strcmp(iface, zwp_primary_selection_device_manager_v1_interface.name) == 0) {
+        wl_prim_mgr = wl_registry_bind(reg, name, &zwp_primary_selection_device_manager_v1_interface,
+                                       version < 1 ? version : 1);
+        if (wl_prim_mgr && wl_seat && !wl_prim_dev) {
+            wl_prim_dev = zwp_primary_selection_device_manager_v1_get_device(wl_prim_mgr, wl_seat);
+            if (wl_prim_dev) zwp_primary_selection_device_v1_add_listener(wl_prim_dev, &wl_prim_dev_listeners, NULL);
+        }
+#endif
+    }
+}
+static void wl_registry_global_remove(void *data, struct wl_registry *reg, uint32_t name) {
+    (void)data; (void)reg; (void)name;
+}
+
+static void xdg_wm_base_ping(void *data, struct xdg_wm_base *base, uint32_t serial) {
+    (void)data;
+    xdg_wm_base_pong(base, serial);
+}
+
+static void xdg_surface_configure(void *data, struct xdg_surface *surf, uint32_t serial) {
+    (void)data;
+    xdg_surface_ack_configure(surf, serial);
+    if (wl_surf) wl_surface_commit(wl_surf);
+}
+
+static void xdg_toplevel_configure(void *data, struct xdg_toplevel *top, int32_t w, int32_t h, struct wl_array *states) {
+    (void)data; (void)top; (void)states;
+    if (w <= 0 || h <= 0) return;
+    // resize_terminal takes pixel dims; it reflows cols/rows + reallocs pixels[]
+    resize_terminal(w, h);
+    // resize_terminal no-ops when the size is unchanged, which would skip
+    // framebuffer allocation on the very first configure; guarantee it.
+    if (!pixels) init_framebuffer(win_w, win_h);
+    if (!wl_buf || wl_buf_w != win_w || wl_buf_h != win_h) wayland_alloc_buffer();
+    dirty_all = 1;
+    wl_have_size = 1;
+}
+static void xdg_toplevel_close(void *data, struct xdg_toplevel *top) {
+    (void)data; (void)top;
+    wl_running = 0;
+}
+
+static void wl_seat_capability(void *data, struct wl_seat *seat, uint32_t caps) {
+    (void)data;
+    wl_seat_caps = caps;
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wl_kb) {
+        wl_kb = wl_seat_get_keyboard(seat);
+        if (wl_kb) wl_keyboard_add_listener(wl_kb, &wl_kb_listeners, NULL);
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !wl_ptr) {
+        wl_ptr = wl_seat_get_pointer(seat);
+        if (wl_ptr) wl_pointer_add_listener(wl_ptr, &wl_ptr_listeners, NULL);
+    }
+    // Create data device for clipboard support
+    if (wl_data_device_mgr && !wl_data_dev) {
+        wl_data_dev = wl_data_device_manager_get_data_device(wl_data_device_mgr, seat);
+        if (wl_data_dev) wl_data_device_add_listener(wl_data_dev, &wl_data_device_listeners, NULL);
+    }
+#ifdef HAVE_PRIMARY_SELECTION
+    // Primary-selection device for middle-click paste
+    if (wl_prim_mgr && !wl_prim_dev) {
+        wl_prim_dev = zwp_primary_selection_device_manager_v1_get_device(wl_prim_mgr, seat);
+        if (wl_prim_dev) zwp_primary_selection_device_v1_add_listener(wl_prim_dev, &wl_prim_dev_listeners, NULL);
+    }
+#endif
+    if (debug_wl) fprintf(stderr, "goatty: wl seat caps=0x%x kb=%p ptr=%p\n",
+                          caps, (void *)wl_kb, (void *)wl_ptr);
+}
+
+// ---- keyboard callbacks ----
+static void wl_kb_keymap(void *data, struct wl_keyboard *kb, uint32_t format, int32_t fd, uint32_t size) {
+    (void)data; (void)kb;
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { if (fd >= 0) close(fd); return; }
+    if (xkb_map)   { xkb_keymap_unref(xkb_map);   xkb_map = NULL; }
+    if (xkb_state) { xkb_state_unref(xkb_state);  xkb_state = NULL; }
+    // xkbcommon has no from_fd constructor; map the fd and compile from the
+    // string, exactly like kitty's GLFW Wayland backend.
+    char *map_str = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map_str == MAP_FAILED) {
+        if (debug_wl) fprintf(stderr, "goatty: wl keymap mmap failed (size %u)\n", size);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    if (xkb_map)   { xkb_keymap_unref(xkb_map);  xkb_map = NULL; }
+    if (xkb_state) { xkb_state_unref(xkb_state); xkb_state = NULL; }
+    xkb_map = xkb_keymap_new_from_string(xkb_ctx, map_str,
+                                          XKB_KEYMAP_FORMAT_TEXT_V1,
+                                          XKB_KEYMAP_COMPILE_NO_FLAGS);
+    if (xkb_map) xkb_state = xkb_state_new(xkb_map);
+    munmap(map_str, (size_t)size);
+    if (fd >= 0) close(fd);
+    if (debug_wl) fprintf(stderr, "goatty: wl keymap fmt=%u size=%u -> map=%p state=%p\n",
+                          format, size, (void *)xkb_map, (void *)xkb_state);
+}
+static void wl_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) {
+    (void)data; (void)kb;
+    wl_last_serial = serial;  // Track for clipboard set_selection
+    if (debug_wl) fprintf(stderr, "goatty: wl key kc=%u state=%u\n", key, state);
+    wayland_handle_key(key, state, time);
+}
+static void wl_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t loc, uint32_t group) {
+    (void)data; (void)kb; (void)serial;
+    if (xkb_state) xkb_state_update_mask(xkb_state, dep, lat, loc, group, 0, 0);
+}
+static void wl_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf, struct wl_array *keys) {
+    (void)data; (void)kb; (void)serial; (void)surf; (void)keys;
+    last_focus_us = get_time_us();
+}
+static void wl_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf) {
+    (void)data; (void)kb; (void)serial; (void)surf;
+}
+
+// ---- buffer release ----
+static void wl_buf_release(void *data, struct wl_buffer *buf) {
+    (void)data; (void)buf;
+    wl_buf_released = 1;
+}
+
+// ---- shm buffer management ----
+static void wayland_free_buffer(void) {
+    if (wl_buf)       { wl_buffer_destroy(wl_buf);     wl_buf = NULL; }
+    if (wl_pool)      { wl_shm_pool_destroy(wl_pool);  wl_pool = NULL; }
+    if (wl_buf_map && wl_buf_map != MAP_FAILED)
+        munmap(wl_buf_map, (size_t)wl_buf_stride * (size_t)wl_buf_h);
+    wl_buf_map = NULL;
+    if (wl_shm_fd >= 0) { close(wl_shm_fd); wl_shm_fd = -1; }
+    wl_buf_w = wl_buf_h = wl_buf_stride = 0;
+}
+
+static void wayland_alloc_buffer(void) {
+    if (win_w <= 0 || win_h <= 0 || !wl_shm) return;
+    wayland_free_buffer();
+    wl_buf_stride = win_w * 4;
+    size_t size = (size_t)wl_buf_stride * (size_t)win_h;
+    wl_shm_fd = wl_memfd("goatty-shm");
+    if (wl_shm_fd < 0) {
+        char tmpl[] = "/tmp/goatty-shm-XXXXXX";
+        wl_shm_fd = mkstemp(tmpl);
+        if (wl_shm_fd >= 0) unlink(tmpl);
+    }
+    if (wl_shm_fd < 0) { fprintf(stderr, "goatty: cannot create shm buffer fd\n"); return; }
+    if (ftruncate(wl_shm_fd, (off_t)size) != 0) {
+        perror("goatty: ftruncate"); close(wl_shm_fd); wl_shm_fd = -1; return;
+    }
+    wl_buf_map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, wl_shm_fd, 0);
+    if (wl_buf_map == MAP_FAILED) {
+        perror("goatty: mmap"); wl_buf_map = NULL; close(wl_shm_fd); wl_shm_fd = -1; return;
+    }
+    wl_pool = wl_shm_create_pool(wl_shm, wl_shm_fd, (int32_t)size);
+    if (!wl_pool) { wayland_free_buffer(); return; }
+    wl_buf = wl_shm_pool_create_buffer(wl_pool, 0, (int32_t)win_w, (int32_t)win_h,
+                                       (int32_t)wl_buf_stride, WL_SHM_FORMAT_XRGB8888);
+    if (!wl_buf) { wayland_free_buffer(); return; }
+    wl_buffer_add_listener(wl_buf, &wl_buf_listeners, NULL);
+    wl_buf_w = win_w; wl_buf_h = win_h;
+    wl_buf_released = 1;
+    memset(wl_buf_map, 0, size);
+}
+
+static void wayland_set_title(const char *title) {
+    if (xdg_top) xdg_toplevel_set_title(xdg_top, title);
+}
+
+// ---- connect + surface setup; blocks until the first configure ----
+static void wayland_init(const char *title) {
+    wl_dpy = wl_display_connect(NULL);
+    if (!wl_dpy) { fprintf(stderr, "goatty: cannot connect to Wayland display\n"); return; }
+    // The xkb context must exist before the registry roundtrip: binding the
+    // seat delivers the keyboard keymap event during that roundtrip.
+    xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    debug_wl = getenv("GOATTY_DEBUG_WAYLAND") != NULL;
+    wl_registry = wl_display_get_registry(wl_dpy);
+    wl_registry_add_listener(wl_registry, &wl_registry_listeners, NULL);
+    wl_display_roundtrip(wl_dpy);
+    if (!wl_compositor || !wl_shm || !xdg_wm_base || !wl_seat) {
+        fprintf(stderr, "goatty: compositor is missing required Wayland globals\n");
+        return;
+    }
+    wl_surf = wl_compositor_create_surface(wl_compositor);
+    xdg_surf = xdg_wm_base_get_xdg_surface(xdg_wm_base, wl_surf);
+    xdg_surface_add_listener(xdg_surf, &xdg_surface_listeners, NULL);
+    xdg_top = xdg_surface_get_toplevel(xdg_surf);
+    xdg_toplevel_add_listener(xdg_top, &xdg_toplevel_listeners, NULL);
+    xdg_toplevel_set_title(xdg_top, (title && *title) ? title : "Goatty");
+    xdg_toplevel_set_app_id(xdg_top, "goatty");
+    wl_surface_commit(wl_surf);
+    while (!wl_have_size && wl_running) {
+        if (wl_display_dispatch(wl_dpy) < 0) break;
+    }
+}
+
+// ---- pointer / mouse handling (mirrors the X11 ButtonPress/Release/Motion) ----
+// Translate the current xkb modifier state into the X11 mask bits the shared
+// mouse-reporting code expects.
+static unsigned int wayland_x11_mods(void) {
+    unsigned int m = 0;
+    if (!xkb_state) return 0;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_SHIFT,   XKB_STATE_MODS_EFFECTIVE)) m |= ShiftMask;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE)) m |= ControlMask;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_MOD1,    XKB_STATE_MODS_EFFECTIVE)) m |= Mod1Mask;
+    return m;
+}
+
+static void wayland_mouse_button(int button, int px, int py, unsigned int xmods, uint64_t click_ms) {
+    if (replay_mode) return;
+    int c = (px - padding_x) / char_w;
+    int r = (py - padding_y) / char_h;
+    if (c < 0) c = 0;
+    if (c >= cols) c = cols - 1;
+    if (r < 0) r = 0;
+    if (r >= rows) r = rows - 1;
+
+    if (mouse_mode != MOUSE_MODE_OFF && !(xmods & ShiftMask)) {
+        int btn = (button == 0) ? 0 : (button == 1) ? 1 : (button == 2) ? 2 : -1;
+        if (btn >= 0) {
+            if (xmods & ShiftMask)   btn |= 4;
+            if (xmods & Mod1Mask)    btn |= 8;
+            if (xmods & ControlMask) btn |= 16;
+            char mbuf[32]; int mlen;
+            if (mouse_sgr)      mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dM", btn, c + 1, r + 1);
+            else if (btn < 32)  mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + btn, 33 + c, 33 + r);
+            else                mlen = 0;
+            if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
+        }
+        return;
+    }
+
+    if (button == 0) {  // left: click counting, word/line select, click-to-move
+        if (click_ms - last_click_time < 350 && abs(c - last_click_c) <= 1 && r == last_click_r)
+            click_count++;
+        else
+            click_count = 1;
+        last_click_time = (Time)click_ms;
+        last_click_c = c;
+        last_click_r = r;
+        if (click_count == 2)      select_word_at(r, c);
+        else if (click_count >= 3) select_line_at(r);
+        else {
+            int had_selection = sel_active && (sel_start_r != sel_end_r || sel_start_c != sel_end_c);
+            sel_active = 1;
+            sel_start_c = sel_end_c = c;
+            sel_start_r = sel_end_r = r;
+            dirty_all = 1;
+            if (!had_selection) move_cursor_to_click(c, r);
+        }
+    }
+    // button == 1 (middle): paste the primary selection (falls back to the
+    // clipboard when the compositor lacks zwp_primary_selection)
+    if (button == 1) {
+        wayland_paste_primary_or_clipboard();
+    }
+}
+
+static void wayland_mouse_motion(int px, int py, unsigned int xmods) {
+    if (replay_mode) return;
+    int c = (px - padding_x) / char_w;
+    int r = (py - padding_y) / char_h;
+    if (c < 0) c = 0;
+    if (c >= cols) c = cols - 1;
+    if (r < 0) r = 0;
+    if (r >= rows) r = rows - 1;
+
+    if (mouse_mode != MOUSE_MODE_OFF && !(xmods & ShiftMask)) {
+        if (mouse_mode == MOUSE_MODE_BUTTON_EVENT && !(wl_btn_mask & 7)) return;
+        int btn = 32;
+        if      (wl_btn_mask & 1) btn += 0;
+        else if (wl_btn_mask & 2) btn += 1;
+        else if (wl_btn_mask & 4) btn += 2;
+        else                      btn += 3;
+        if (xmods & ShiftMask)   btn |= 4;
+        if (xmods & Mod1Mask)    btn |= 8;
+        if (xmods & ControlMask) btn |= 16;
+        char mbuf[32]; int mlen;
+        if (mouse_sgr) mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dM", btn, c + 1, r + 1);
+        else           mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + btn, 33 + c, 33 + r);
+        if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
+        return;
+    }
+
+    if (sel_active) {  // drag-extend the selection
+        if (c != sel_end_c || r != sel_end_r) {
+            sel_end_c = c;
+            sel_end_r = r;
+            dirty_all = 1;
+        }
+    }
+}
+
+static void wayland_mouse_release(int button, int px, int py, unsigned int xmods) {
+    if (replay_mode) return;
+    int c = (px - padding_x) / char_w;
+    int r = (py - padding_y) / char_h;
+    if (c < 0) c = 0;
+    if (c >= cols) c = cols - 1;
+    if (r < 0) r = 0;
+    if (r >= rows) r = rows - 1;
+
+    if (mouse_mode != MOUSE_MODE_OFF && !(xmods & ShiftMask)) {
+        int btn = (button == 0) ? 0 : (button == 1) ? 1 : (button == 2) ? 2 : -1;
+        if (btn >= 0) {
+            if (xmods & ShiftMask)   btn |= 4;
+            if (xmods & Mod1Mask)    btn |= 8;
+            if (xmods & ControlMask) btn |= 16;
+            char mbuf[32]; int mlen;
+            if (mouse_sgr) mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dm", btn, c + 1, r + 1);
+            else           mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + 3, 33 + c, 33 + r);
+            if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
+        }
+        return;
+    }
+
+    if (button == 0 && sel_active) {
+        sel_active = 0;
+        sel_end_c = c;
+        sel_end_r = r;
+        if (sel_start_c == sel_end_c && sel_start_r == sel_end_r) {
+            sel_start_r = sel_start_c = sel_end_r = sel_end_c = -1;
+        } else {
+            copy_selection_text();
+        }
+        dirty_all = 1;
+    }
+}
+
+static void wl_ptr_enter(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)data; (void)ptr; (void)serial; (void)surf;
+    wl_ptr_fx = wl_fixed_to_double(sx);
+    wl_ptr_fy = wl_fixed_to_double(sy);
+}
+static void wl_ptr_leave(void *data, struct wl_pointer *ptr, uint32_t serial, struct wl_surface *surf) {
+    (void)data; (void)ptr; (void)serial; (void)surf;
+    wl_btn_mask = 0;
+}
+static void wl_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, wl_fixed_t sx, wl_fixed_t sy) {
+    (void)data; (void)ptr; (void)time;
+    wl_ptr_fx = wl_fixed_to_double(sx);
+    wl_ptr_fy = wl_fixed_to_double(sy);
+    wayland_mouse_motion((int)wl_ptr_fx, (int)wl_ptr_fy, wayland_x11_mods());
+}
+static void wl_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
+    (void)data; (void)ptr;
+    wl_last_serial = serial;  // Track for clipboard set_selection
+    int btn = -1;
+    if      (button == 0x110) btn = 0;  // BTN_LEFT
+    else if (button == 0x112) btn = 1;  // BTN_MIDDLE
+    else if (button == 0x111) btn = 2;  // BTN_RIGHT
+    if (btn < 0) return;
+    unsigned int xmods = wayland_x11_mods();
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        wl_btn_mask |= (1 << btn);
+        wayland_mouse_button(btn, (int)wl_ptr_fx, (int)wl_ptr_fy, xmods, (uint64_t)time);
+    } else {
+        wl_btn_mask &= ~(1 << btn);
+        wayland_mouse_release(btn, (int)wl_ptr_fx, (int)wl_ptr_fy, xmods);
+    }
+}
+static void wl_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
+    (void)data; (void)ptr; (void)time;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || replay_mode) return;
+    double v = wl_fixed_to_double(value);
+    if (v == 0) return;
+
+    // Scroll amount model (mirrors kitty via GLFW's Wayland backend):
+    //  - discrete wheel events (axis_discrete set, or source=wheel) are
+    //    stepped: one event per detent, 3 lines (same as X11 Button4/5).
+    //  - finger/touchpad/continuous sources emit values in the coordinate
+    //    space of motion events (pixels): accumulate them and scroll whole
+    //    lines, keeping the sub-cell remainder (kitty's HIGHRES model). This
+    //    is what makes touchpad scrolling smooth instead of jumpy.
+    int amount;  // lines toward the newest content (>0 = toward newest)
+    if (wl_axis_discrete != 0 || wl_axis_source == WL_POINTER_AXIS_SOURCE_WHEEL) {
+        amount = (v > 0) ? 3 : -3;
+        wl_scroll_pending = 0;
+    } else {
+        wl_scroll_pending += v;
+        if (char_h <= 0) return;
+        amount = (int)(wl_scroll_pending / char_h);  // truncate toward zero
+        if (amount != 0) {
+            wl_scroll_pending -= (double)amount * char_h;
+        } else if (fabs(wl_scroll_pending) >= char_h / 2.0) {
+            // slow scrolls must still move: once half a cell has accumulated,
+            // force one line (kitty's minimum-lines behaviour)
+            amount = (wl_scroll_pending > 0) ? 1 : -1;
+            wl_scroll_pending = 0;
+        } else {
+            wl_axis_discrete = 0;  // consume: next detent sends its own
+            return;
+        }
+    }
+    wl_axis_discrete = 0;  // consume: the next detent/tick sends its own
+    if (amount == 0) return;
+
+    if (live_term.is_alt_screen) {
+        // In alt-screen: send Up/Down arrow (scroll 1 line)
+        const char *seq = (amount > 0) ? "\x1b[B" : "\x1b[A";
+        int reps = (amount > 0) ? amount : -amount;
+        for (int i = 0; i < reps; i++) pty_write(pty_master, seq, 3);
+    } else {
+        scroll_offset -= amount;
+        if (scroll_offset > hist_count) scroll_offset = hist_count;
+        if (scroll_offset < 0) scroll_offset = 0;
+        dirty_all = 1;
+    }
+}
+
+// ---- keyboard: xkbcommon -> shared encoder core ----
+static void wayland_handle_key(uint32_t keycode, uint32_t key_state, uint32_t time_ms) {
+    (void)time_ms;
+    if (!xkb_state || !xkb_map || keycode >= 256) {
+        if (debug_wl) fprintf(stderr, "goatty: wl key dropped state=%p map=%p kc=%u\n",
+                              (void *)xkb_state, (void *)xkb_map, keycode);
+        return;
+    }
+    // wl_keyboard delivers raw evdev codes; xkbcommon keymaps are indexed by
+    // evdev+8 (the xkb/X11 keycode). kitty's GLFW backend applies the same +8.
+    xkb_keycode_t xkc = (xkb_keycode_t)keycode + 8;
+    int pressed = (key_state == WL_KEYBOARD_KEY_STATE_PRESSED || key_state == WL_KEYBOARD_KEY_STATE_REPEATED);
+    int action;
+    if (pressed) {
+        // REPEATED state means this is an auto-repeat event
+        action = (key_state == WL_KEYBOARD_KEY_STATE_REPEATED || wl_key_down[keycode]) ? KBD_ACT_REPEAT : KBD_ACT_PRESS;
+        wl_key_down[keycode] = 1;
+        // Start synthetic repeat tracking if compositor isn't sending repeats
+        if (key_state == WL_KEYBOARD_KEY_STATE_PRESSED && wl_key_repeat_rate > 0) {
+            wl_repeat_key = keycode;
+            wl_repeat_next_us = get_time_us() + (wl_key_repeat_delay * 1000ULL);
+        }
+    } else {
+        if (!wl_key_down[keycode]) return;   // release of a key we never saw pressed
+        action = KBD_ACT_RELEASE;
+        wl_key_down[keycode] = 0;
+        // Stop synthetic repeat tracking
+        if (wl_repeat_key == keycode) {
+            wl_repeat_key = 0;
+            wl_repeat_next_us = 0;
+        }
+    }
+    xkb_state_update_key(xkb_state, xkc, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+
+    unsigned int mods = 0;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_SHIFT,   XKB_STATE_MODS_EFFECTIVE)) mods |= KBD_MOD_SHIFT;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE)) mods |= KBD_MOD_CTRL;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_MOD1,    XKB_STATE_MODS_EFFECTIVE)) mods |= KBD_MOD_ALT;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_MOD4,    XKB_STATE_MODS_EFFECTIVE)) mods |= KBD_MOD_SUPER;
+    if (xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_CAPS,    XKB_STATE_MODS_LOCKED))    mods |= KBD_MOD_CAPS;
+    int numlock_on = xkb_state_mod_name_is_active(xkb_state, XKB_MOD_NAME_MOD2, XKB_STATE_MODS_LOCKED);
+    if (numlock_on) mods |= KBD_MOD_NUMLOCK;
+
+    int text_blocked = (mods & (KBD_MOD_CTRL | KBD_MOD_ALT | KBD_MOD_SUPER)) != 0;
+
+    // base = level 0, shifted = level 1, cur = current level (xkbcommon keysym
+    // values are numerically identical to X11 KeySyms, so the shared encoder's
+    // functional/codepoint mapping works unchanged).
+    xkb_layout_index_t layout = xkb_state_key_get_layout(xkb_state, xkc);
+    const xkb_keysym_t *base_syms = NULL;
+    const xkb_keysym_t *shift_syms = NULL;
+    int nb = xkb_keymap_key_get_syms_by_level(xkb_map, xkc, layout, 0, &base_syms);
+    int ns = xkb_keymap_key_get_syms_by_level(xkb_map, xkc, layout, 1, &shift_syms);
+    KeySym base_ks    = (nb > 0 && base_syms)  ? (KeySym)base_syms[0]  : NoSymbol;
+    KeySym shifted_ks = (ns > 0 && shift_syms) ? (KeySym)shift_syms[0] : NoSymbol;
+    KeySym cur_ks     = (KeySym)xkb_state_key_get_one_sym(xkb_state, xkc);
+
+    char kbuf[64];
+    int klen = xkb_state_key_get_utf8(xkb_state, xkc, kbuf, sizeof(kbuf));
+    if (klen < 0) klen = 0;
+    kbuf[sizeof(kbuf) - 1] = '\0';
+
+    if (debug_wl) fprintf(stderr, "goatty: wl key base=0x%lx shifted=0x%lx cur=0x%lx mods=%u num=%d tb=%d len=%d act=%d text='%s'\n",
+                          (unsigned long)base_ks, (unsigned long)shifted_ks, (unsigned long)cur_ks,
+                          mods, numlock_on, text_blocked, klen, action, klen > 0 ? kbuf : "");
+
+    // Terminal-level keybindings (copy/paste, scrollback, zoom, replay, HUD)
+    // behave identically under Wayland: route press events through the shared
+    // handler before sending anything to the pty. Release events and modifier
+    // keys go straight through, like the X11 backend.
+    if (action != KBD_ACT_RELEASE && !is_modifier_keysym(cur_ks)) {
+        unsigned int sym_mods = 0;
+        if (mods & KBD_MOD_CTRL)  sym_mods |= BIND_MOD_CTRL;
+        if (mods & KBD_MOD_SHIFT) sym_mods |= BIND_MOD_SHIFT;
+        if (mods & KBD_MOD_ALT)   sym_mods |= BIND_MOD_ALT;
+        if (mods & KBD_MOD_SUPER) sym_mods |= BIND_MOD_SUPER;
+        if (handle_common_key(cur_ks, sym_mods, action)) return;
+    }
+
+    kbd_send_to_pty_core(base_ks, shifted_ks, cur_ks, mods, numlock_on, text_blocked,
+                         kbuf, klen, action);
+}
+
+// ---- presentation: copy the dirty band from pixels[] into the shm buffer ----
+static void wayland_present(void) {
+    if (!wl_surf || !wl_buf || !wl_buf_map) return;
+    if (!wl_dirty_valid || !wl_buf_released) return;
+    if (win_w != wl_buf_w || win_h != wl_buf_h) { wl_dirty_valid = 0; return; }
+    int y0 = wl_dirty_y0, y1 = wl_dirty_y1;
+    if (y0 < 0) y0 = 0;
+    if (y1 > win_h) y1 = win_h;
+    if (y1 <= y0) { wl_dirty_valid = 0; return; }
+    for (int y = y0; y < y1; y++) {
+        memcpy(wl_buf_map + (size_t)y * (size_t)wl_buf_w,
+               pixels + (size_t)y * (size_t)win_w,
+               (size_t)win_w * sizeof(uint32_t));
+    }
+    wl_dirty_valid = 0;
+    wl_buf_released = 0;
+    wl_surface_attach(wl_surf, wl_buf, 0, 0);
+    wl_surface_damage_buffer(wl_surf, 0, y0, win_w, y1 - y0);
+    wl_surface_commit(wl_surf);
+    wl_display_flush(wl_dpy);
+}
+
+// ---- event loop; mirrors the X11 loop. Returns child_alive (1 = shell still
+// running, so the caller should cleanup_resources(pid); 0 = it was reaped). ----
+static int wayland_run(pid_t child_pid) {
+    struct pollfd fds[3];
+    fds[0].fd = pty_master;
+    fds[0].events = POLLIN;
+    fds[1].fd = wl_display_get_fd(wl_dpy);
+    fds[1].events = POLLIN;
+    fds[2].fd = -1;
+    fds[2].events = 0;
+
+    int child_alive = 1;
+    while (wl_running) {
+        // Retry any paste bytes the pty could not accept yet
+        if (wl_paste_buf_len > 0) wl_paste_flush();
+
+        if (sig_reload_theme) {
+            sig_reload_theme = 0;
+            load_theme_colors(0);
+        } else {
+            uint64_t now_us = get_time_us();
+            if (now_us - last_theme_check_us >= 500000ULL) {
+                last_theme_check_us = now_us;
+                check_and_reload_theme();
+            }
+        }
+
+        if (cursor_blink_enabled && !replay_mode && live_term.cursor_visible) {
+            uint64_t now_blink = get_time_us();
+            if (now_blink - last_cursor_blink_us >= 500000ULL) {
+                last_cursor_blink_us = now_blink;
+                cursor_blink_state = !cursor_blink_state;
+                dirty_all = 1;
+            }
+        }
+
+        cursor_trail_tick();
+        
+        // Synthetic key repeat: generate repeat events if compositor isn't sending them
+        if (wl_repeat_key && wl_key_repeat_rate > 0) {
+            uint64_t now_us = get_time_us();
+            if (now_us >= wl_repeat_next_us) {
+                // Time for a repeat — generate it
+                uint32_t keycode = wl_repeat_key;
+                wayland_handle_key(keycode, WL_KEYBOARD_KEY_STATE_PRESSED, 0);
+                // Schedule next repeat
+                wl_repeat_next_us = now_us + (1000000ULL / wl_key_repeat_rate);
+            }
+        }
+        
+        render_frame();
+        wayland_present();
+
+        int status;
+        pid_t wpid = waitpid(child_pid, &status, WNOHANG);
+        if (wpid == child_pid || (wpid < 0 && errno != EINTR)) {
+            child_alive = 0;
+            char buf[16384];
+            ssize_t n;
+            while ((n = read(pty_master, buf, sizeof(buf))) > 0) {
+                for (ssize_t i = 0; i < n; i++)
+                    term_put_byte_internal(&live_term, (unsigned char)buf[i], 1);
+            }
+            render_frame();
+            wayland_present();
+            break;
+        }
+
+        int nfds = 2;
+        if (wl_paste_fd >= 0) {
+            fds[2].fd = wl_paste_fd;
+            fds[2].events = POLLIN;
+            nfds = 3;
+        } else {
+            fds[2].fd = -1;
+            fds[2].events = 0;
+        }
+
+        int ret = poll(fds, nfds, cursor_trail_frame_active ? 8 : 20);
+        if (ret < 0 && errno == EINTR) continue;
+
+        if (fds[0].revents & POLLIN) {
+            if (cursor_blink_enabled) {
+                cursor_blink_state = 1;
+                last_cursor_blink_us = get_time_us();
+            }
+            // Single read per loop iteration (kitty-style): process one chunk,
+            // then fall through to render_frame() + wayland_present() so that
+            // intermediate states (progress bars, multi-line updates) are
+            // visible. The old while-drain loop processed ALL available data
+            // before rendering, so fast output like "aura -Syyu" was only
+            // ever seen in its final state.
+            // Use a smaller buffer (4KB) to get more frequent renders.
+            char buf[4096];
+            ssize_t n = read(pty_master, buf, sizeof(buf));
+            if (n > 0) {
+                if (flight_start_us == 0) flight_start_us = get_time_us();
+                uint64_t now = get_time_us();
+                int f_idx = flight_head;
+                if (flight_log[f_idx].data) free(flight_log[f_idx].data);
+                flight_log[f_idx].ts_us = now;
+                flight_log[f_idx].data = malloc(n);
+                if (flight_log[f_idx].data) {
+                    flight_log[f_idx].len = n;
+                    memcpy(flight_log[f_idx].data, buf, n);
+                } else {
+                    flight_log[f_idx].len = 0;
+                }
+                flight_head = (flight_head + 1) % MAX_FLIGHT_CHUNKS;
+                if (flight_count < MAX_FLIGHT_CHUNKS) flight_count++;
+                flight_total_recorded++;
+                for (ssize_t i = 0; i < n; i++)
+                    term_put_byte_internal(&live_term, (unsigned char)buf[i], 1);
+                if (!replay_mode && scroll_offset > 0) {
+                    scroll_offset = 0;
+                    dirty_all = 1;
+                }
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                           errno != EINTR)) {
+                wl_running = 0;
+            }
+        }
+
+        if (fds[1].revents & POLLIN) {
+            while (wl_display_prepare_read(wl_dpy) != 0) {
+                wl_display_dispatch_pending(wl_dpy);
+            }
+            wl_display_flush(wl_dpy);
+            if (wl_display_read_events(wl_dpy) == 0) {
+                wl_display_dispatch_pending(wl_dpy);
+            } else {
+                wl_display_cancel_read(wl_dpy);
+            }
+        }
+
+        if (nfds == 3 && (fds[2].revents & (POLLIN | POLLERR | POLLHUP))) {
+            wl_paste_read();
+        }
+    }
+    return child_alive;
+}
+#endif /* USE_WAYLAND */
 
 int main(int argc, char *argv[]) {
     setlocale(LC_ALL, "");
     init_gamma_lut();
     init_default_keybindings();
+    if (getenv("GOATTY_DEBUG_KEYBOARD")) debug_keyboard = 1;
     const char *opt_title = NULL;
     const char *opt_dir = NULL;
     const char *opt_class = NULL;
@@ -3305,20 +6740,20 @@ int main(int argc, char *argv[]) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-e") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: -e requires an argument\n");
+                fprintf(stderr, "goatty: -e requires an argument\n");
                 return 1;
             }
             cmd_argv = &argv[i + 1];
             break;
         } else if (strcmp(argv[i], "-T") == 0 || strcmp(argv[i], "-t") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             opt_title = argv[++i];
         } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--working-directory") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             opt_dir = argv[++i];
@@ -3326,7 +6761,7 @@ int main(int argc, char *argv[]) {
             opt_dir = argv[i] + 20;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--font-size") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             int sz = atoi(argv[++i]);
@@ -3342,7 +6777,7 @@ int main(int argc, char *argv[]) {
             }
         } else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--font") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             const char *farg = argv[++i];
@@ -3352,7 +6787,7 @@ int main(int argc, char *argv[]) {
             snprintf(config_font_family, sizeof(config_font_family), "%s", farg);
         } else if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--class") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             opt_class = argv[++i];
@@ -3360,7 +6795,7 @@ int main(int argc, char *argv[]) {
             opt_class = argv[i] + 8;
         } else if (strcmp(argv[i], "-p") == 0 || strcmp(argv[i], "--padding") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "dwmterm: %s requires an argument\n", argv[i]);
+                fprintf(stderr, "goatty: %s requires an argument\n", argv[i]);
                 return 1;
             }
             int p = atoi(argv[++i]);
@@ -3369,16 +6804,16 @@ int main(int argc, char *argv[]) {
             int p = atoi(argv[i] + 10);
             if (p >= 0 && p <= 100) { padding = p; padding_x = p; padding_y = p; }
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
-            printf("dwmterm %s\n", VERSION);
+            printf("goatty %s\n", VERSION);
             return 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: dwmterm [options] [-e <cmd> [args...]]\n\n"
+            printf("Usage: goatty [options] [-e <cmd> [args...]]\n\n"
                    "Options:\n"
                    "  -e <cmd> [args...]             Execute command with arguments instead of shell\n"
                    "  -T, -t <title>                 Override initial window title\n"
                    "  -d, --working-directory <dir>  Set starting working directory\n"
                    "  -s, --font-size <pt>           Set font size in points (6..72, default: 12)\n"
-                   "  -f, --font <family>            Set font family (e.g. 'MesloLGS Nerd Font')\n"
+                   "  -f, --font <family>            Set font family (e.g. 'JetBrainsMono Nerd Font')\n"
                    "  -c, --class <name>             Set window class and instance name\n"
                    "  -p, --padding <px>             Set internal window padding in pixels (default: 12)\n"
                    "  -v, --version                  Display version information and exit\n"
@@ -3390,8 +6825,8 @@ int main(int argc, char *argv[]) {
             }
             break;
         } else {
-            fprintf(stderr, "dwmterm: invalid option '%s'\n", argv[i]);
-            fprintf(stderr, "Try 'dwmterm --help' for more information.\n");
+            fprintf(stderr, "goatty: invalid option '%s'\n", argv[i]);
+            fprintf(stderr, "Try 'goatty --help' for more information.\n");
             return 1;
         }
     }
@@ -3399,7 +6834,7 @@ int main(int argc, char *argv[]) {
     if (opt_dir) {
         struct stat st;
         if (stat(opt_dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "dwmterm: cannot access directory '%s': No such directory\n", opt_dir);
+            fprintf(stderr, "goatty: cannot access directory '%s': No such directory\n", opt_dir);
             return 1;
         }
     }
@@ -3407,13 +6842,35 @@ int main(int argc, char *argv[]) {
     load_theme_colors(1);
     signal(SIGUSR1, handle_sigusr1);
 
-    dpy = XOpenDisplay(NULL);
-    if (!dpy) {
-        fprintf(stderr, "Cannot open X display\n");
-        return 1;
+#ifdef USE_WAYLAND
+    // Native Wayland when a compositor socket is present; the X11 path stays
+    // the default when WAYLAND_DISPLAY is unset.
+    use_wayland = (getenv("WAYLAND_DISPLAY") != NULL);
+#endif
+
+#ifdef USE_WAYLAND
+    if (use_wayland) {
+        // Wayland exposes no DPI; assume the X11 default of 96 so the
+        // point-based margin/font scaling below matches X11 behaviour.
+        display_dpi = 96;
+    } else
+#endif
+    {
+        dpy = XOpenDisplay(NULL);
+        if (!dpy) {
+            fprintf(stderr, "Cannot open X display\n");
+            return 1;
+        }
+        detect_modifier_masks(dpy);
+        update_display_dpi(dpy);
     }
-    detect_modifier_masks(dpy);
-    update_display_dpi(dpy);
+
+    // Default margin matches kitty's window_margin_width (in points, so it
+    // scales with the display DPI); a config padding value takes precedence
+    if (!padding_user_set) {
+        int p = (int)(DEFAULT_MARGIN_PT * display_dpi / 72.0 + 0.5);
+        padding = padding_x = padding_y = p;
+    }
 
     if (FT_Init_FreeType(&ft_lib)) {
         fprintf(stderr, "Failed to initialize FreeType\n");
@@ -3427,6 +6884,7 @@ int main(int argc, char *argv[]) {
         XCloseDisplay(dpy);
         return 1;
     }
+    fc_inited = 1;
 
     int face_idx = 0;
     char *font_file = NULL;
@@ -3436,16 +6894,27 @@ int main(int argc, char *argv[]) {
     if (config_font_family[0]) {
         font_file = resolve_font_path(config_font_family, 1, &face_idx);
         if (font_file && FT_New_Face(ft_lib, font_file, face_idx, &ft_face) == 0) {
-            // Successfully loaded custom font
-        } else {
+            if (!face_has_basic_latin(ft_face)) {
+                fprintf(stderr, "goatty: warning: requested font '%s' lacks basic Latin glyphs, falling back\n",
+                        config_font_family);
+                FT_Done_Face(ft_face);
+                ft_face = NULL;
+            }
+        }
+        if (!ft_face) {
             if (font_file) { free(font_file); font_file = NULL; }
-            fprintf(stderr, "dwmterm: warning: could not load requested font '%s', falling back to defaults\n", config_font_family);
+            fprintf(stderr, "goatty: warning: could not load requested font '%s', falling back to defaults\n", config_font_family);
         }
     }
 
     if (!ft_face) {
-        // 1. Cascade through system Fontconfig monospace patterns and aliases
+        // 1. Cascade through system Fontconfig monospace patterns and aliases.
+        // Non-Mono Nerd Font first: the Mono variant edits wide Nerd-Font
+        // symbols down to monospace width (a 14px icon becomes 9px), which
+        // reads as shrunken glyphs. kitty uses the non-Mono family.
         const char *fc_cascade[] = {
+            "JetBrainsMono Nerd Font",
+            "JetBrainsMono Nerd Font Mono",
             "monospace",
             "ui-monospace",
             "fixed",
@@ -3457,7 +6926,9 @@ int main(int argc, char *argv[]) {
             font_file = resolve_font_path(fc_cascade[i], 0, &face_idx);
             if (font_file) {
                 if (FT_New_Face(ft_lib, font_file, face_idx, &ft_face) == 0) {
-                    break;
+                    if (face_has_basic_latin(ft_face)) break;
+                    FT_Done_Face(ft_face);
+                    ft_face = NULL;
                 }
                 free(font_file);
                 font_file = NULL;
@@ -3466,7 +6937,7 @@ int main(int argc, char *argv[]) {
     }
 
     if (!ft_face) {
-        // 2. Check bundled Meslo Nerd Font relative to executable, DATADIR, or cwd
+        // 2. Check bundled JetBrainsMono Nerd Font relative to executable, DATADIR, or cwd
         char exe_buf[1024];
         ssize_t elen = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
         if (elen > 0) {
@@ -3475,9 +6946,9 @@ int main(int argc, char *argv[]) {
             if (slash) {
                 *slash = '\0';
                 char fpath[1024];
-                if (snprintf(fpath, sizeof(fpath), "%s/fonts/MesloLGSNerdFont-Regular.ttf", exe_buf) < (int)sizeof(fpath) && access(fpath, R_OK) == 0) {
+                if (snprintf(fpath, sizeof(fpath), "%s/fonts/JetBrainsMonoNerdFont-Regular.ttf", exe_buf) < (int)sizeof(fpath) && access(fpath, R_OK) == 0) {
                     font_file = strdup(fpath);
-                } else if (snprintf(fpath, sizeof(fpath), "%s/../share/dwmterm/fonts/MesloLGSNerdFont-Regular.ttf", exe_buf) < (int)sizeof(fpath) && access(fpath, R_OK) == 0) {
+                } else if (snprintf(fpath, sizeof(fpath), "%s/../share/goatty/fonts/JetBrainsMonoNerdFont-Regular.ttf", exe_buf) < (int)sizeof(fpath) && access(fpath, R_OK) == 0) {
                     font_file = strdup(fpath);
                 }
             }
@@ -3485,12 +6956,12 @@ int main(int argc, char *argv[]) {
         if (!font_file) {
             const char *sys_paths[] = {
 #ifdef DATADIR
-                DATADIR "/dwmterm/fonts/MesloLGSNerdFont-Regular.ttf",
+                DATADIR "/goatty/fonts/JetBrainsMonoNerdFont-Regular.ttf",
 #endif
-                "/usr/local/share/dwmterm/fonts/MesloLGSNerdFont-Regular.ttf",
-                "/usr/share/dwmterm/fonts/MesloLGSNerdFont-Regular.ttf",
-                "fonts/MesloLGSNerdFont-Regular.ttf",
-                "./fonts/MesloLGSNerdFont-Regular.ttf",
+                "/usr/local/share/goatty/fonts/JetBrainsMonoNerdFont-Regular.ttf",
+                "/usr/share/goatty/fonts/JetBrainsMonoNerdFont-Regular.ttf",
+                "fonts/JetBrainsMonoNerdFont-Regular.ttf",
+                "./fonts/JetBrainsMonoNerdFont-Regular.ttf",
                 NULL
             };
             for (int i = 0; sys_paths[i]; i++) {
@@ -3511,8 +6982,7 @@ int main(int argc, char *argv[]) {
     if (!ft_face) {
         // 3. Fall back to remaining Fontconfig lookups
         const char *fallback_names[] = {
-            "MesloLGS Nerd Font",
-            "Meslo Nerd Font",
+            "JetBrainsMono Nerd Font",
             "JetBrainsMono Nerd Font",
             "Nerd Font",
             NULL
@@ -3521,14 +6991,16 @@ int main(int argc, char *argv[]) {
             font_file = resolve_font_path(fallback_names[i], 0, &face_idx);
             if (font_file) {
                 if (FT_New_Face(ft_lib, font_file, face_idx, &ft_face) == 0) {
-                    break;
+                    if (face_has_basic_latin(ft_face)) break;
+                    FT_Done_Face(ft_face);
+                    ft_face = NULL;
                 }
                 free(font_file);
                 font_file = NULL;
             }
         }
         if (!ft_face) {
-            fprintf(stderr, "dwmterm: could not load system monospace or fallback fonts\n");
+            fprintf(stderr, "goatty: could not load system monospace or fallback fonts\n");
             if (font_file) free(font_file);
             FcFini();
             FT_Done_FreeType(ft_lib);
@@ -3537,33 +7009,77 @@ int main(int argc, char *argv[]) {
         }
     }
     if (font_file) free(font_file);
-    FcFini();
 
-    FT_Set_Pixel_Sizes(ft_face, 0, pt_to_px(font_pt));
-    FT_Load_Char(ft_face, 'M', FT_LOAD_RENDER | FT_LOAD_TARGET_LIGHT);
+    set_face_font_size(ft_face, font_pt);
+    FT_Load_Char(ft_face, 'M', term_load_flags());
 
-    char_w = ft_face->glyph->advance.x >> 6;
-    char_h = ft_face->size->metrics.height >> 6;
+    // Load Bold face for SGR-1 rendering (non-fatal if unavailable)
+    {
+        char bold_path[1024];
+        // Try bundled Bold relative to executable
+        char exe_buf[1024];
+        ssize_t elen = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+        if (elen > 0) {
+            exe_buf[elen] = '\0';
+            char *slash = strrchr(exe_buf, '/');
+            if (slash) {
+                *slash = '\0';
+                if (snprintf(bold_path, sizeof(bold_path), "%s/fonts/JetBrainsMonoNerdFont-Bold.ttf", exe_buf) < (int)sizeof(bold_path) && access(bold_path, R_OK) == 0) {
+                    if (FT_New_Face(ft_lib, bold_path, 0, &ft_face_bold) == 0) {
+                        set_face_font_size(ft_face_bold, font_pt);
+                        FT_Load_Char(ft_face_bold, 'M', term_load_flags());
+                    }
+                }
+            }
+        }
+        // Try system paths
+        if (!ft_face_bold) {
+            const char *bold_sys[] = {
+#ifdef DATADIR
+                DATADIR "/goatty/fonts/JetBrainsMonoNerdFont-Bold.ttf",
+#endif
+                "/usr/local/share/goatty/fonts/JetBrainsMonoNerdFont-Bold.ttf",
+                "/usr/share/goatty/fonts/JetBrainsMonoNerdFont-Bold.ttf",
+                "fonts/JetBrainsMonoNerdFont-Bold.ttf",
+                "./fonts/JetBrainsMonoNerdFont-Bold.ttf",
+                NULL
+            };
+            for (int i = 0; bold_sys[i]; i++) {
+                if (access(bold_sys[i], R_OK) == 0) {
+                    if (FT_New_Face(ft_lib, bold_sys[i], 0, &ft_face_bold) == 0) {
+                        set_face_font_size(ft_face_bold, font_pt);
+                        FT_Load_Char(ft_face_bold, 'M', term_load_flags());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // HarfBuzz shaping face for ligatures (non-fatal if unavailable)
+    hb_font = hb_ft_font_create(ft_face, NULL);
+    if (hb_font) hb_ft_font_set_load_flags(hb_font, term_load_flags());
+
+    compute_cell_metrics(ft_face, &char_w, &char_h);
     ascender_px = ft_face->size->metrics.ascender >> 6;
-    if (char_w <= 0) char_w = 8;
-    if (char_h <= 0) char_h = 16;
 
     win_w = cols * char_w + padding_x * 2;
     win_h = rows * char_h + padding_y * 2;
     term_init(&live_term, cols, rows);
     term_init(&replay_term, cols, rows);
     if (!live_term.primary_grid || !replay_term.primary_grid) {
-        fprintf(stderr, "dwmterm: failed to allocate terminal grid buffers\n");
+        fprintf(stderr, "goatty: failed to allocate terminal grid buffers\n");
         cleanup_resources(0);
         return 1;
     }
 
     dirty = calloc(rows, sizeof(uint8_t));
     if (!dirty) {
-        fprintf(stderr, "dwmterm: failed to allocate dirty buffer\n");
+        fprintf(stderr, "goatty: failed to allocate dirty buffer\n");
         cleanup_resources(0);
         return 1;
     }
+    dirty_cap = rows;
     memset(dirty, 1, rows * sizeof(uint8_t));
 
     struct winsize ws = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols, .ws_xpixel = (unsigned short)win_w, .ws_ypixel = (unsigned short)win_h };
@@ -3577,7 +7093,7 @@ int main(int argc, char *argv[]) {
         if (pty_master > 2) close(pty_master);
         if (opt_dir) {
             if (chdir(opt_dir) != 0) {
-                perror("dwmterm: chdir");
+                perror("goatty: chdir");
             }
         }
         configure_child_env();
@@ -3603,6 +7119,19 @@ int main(int argc, char *argv[]) {
     int flags = fcntl(pty_master, F_GETFL, 0);
     fcntl(pty_master, F_SETFL, flags | O_NONBLOCK);
 
+#ifdef USE_WAYLAND
+    if (use_wayland) {
+        wayland_init(opt_title);
+        if (!wl_dpy || !wl_surf) {
+            cleanup_resources(pid);
+            return 1;
+        }
+        int child_alive = wayland_run(pid);
+        cleanup_resources(child_alive ? pid : 0);
+        return 0;
+    }
+#endif
+
     int screen = DefaultScreen(dpy);
     vis = DefaultVisual(dpy, screen);
     depth = DefaultDepth(dpy, screen);
@@ -3616,23 +7145,24 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    XSelectInput(dpy, win, ExposureMask | KeyPressMask | StructureNotifyMask |
-                           ButtonPressMask | ButtonReleaseMask | ButtonMotionMask);
+    XSelectInput(dpy, win, ExposureMask | FocusChangeMask | KeyPressMask | KeyReleaseMask |
+                           StructureNotifyMask | ButtonPressMask | ButtonReleaseMask |
+                           ButtonMotionMask);
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
 
     atom_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
     atom_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
     atom_targets = XInternAtom(dpy, "TARGETS", False);
-    atom_sel_data = XInternAtom(dpy, "DWMTERM_SELECTION", False);
+    atom_sel_data = XInternAtom(dpy, "GOATTY_SELECTION", False);
     atom_net_wm_name = XInternAtom(dpy, "_NET_WM_NAME", False);
     atom_net_wm_icon_name = XInternAtom(dpy, "_NET_WM_ICON_NAME", False);
     atom_net_wm_icon = XInternAtom(dpy, "_NET_WM_ICON", False);
     atom_net_wm_pid = XInternAtom(dpy, "_NET_WM_PID", False);
 
     XClassHint class_hint;
-    class_hint.res_name = (char *) (opt_class ? opt_class : "dwmterm");
-    class_hint.res_class = (char *) (opt_class ? opt_class : "Dwmterm");
+    class_hint.res_name = (char *) (opt_class ? opt_class : "goatty");
+    class_hint.res_class = (char *) (opt_class ? opt_class : "Goatty");
     XSetClassHint(dpy, win, &class_hint);
 
     update_wm_normal_hints();
@@ -3641,7 +7171,15 @@ int main(int argc, char *argv[]) {
     XChangeProperty(dpy, win, atom_net_wm_pid, XA_CARDINAL, 32, PropModeReplace,
                     (unsigned char *)&pid_val, 1);
 
-    set_window_title(opt_title ? opt_title : "DWM-Terminal");
+    // Window transparency for wallpaper bleed under compositors (Hyprland, picom)
+    if (window_opacity > 0.0 && window_opacity < 1.0) {
+        Atom atom_opacity = XInternAtom(dpy, "_NET_WM_WINDOW_OPACITY", False);
+        uint32_t opac = (uint32_t)(window_opacity * 4294967295.0 + 0.5);
+        XChangeProperty(dpy, win, atom_opacity, XA_CARDINAL, 32, PropModeReplace,
+                        (unsigned char *)&opac, 1);
+    }
+
+    set_window_title(opt_title ? opt_title : "Goatty");
     setup_window_icon(dpy, win);
     XMapWindow(dpy, win);
 
@@ -3675,6 +7213,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
+        cursor_trail_tick();
         render_frame();
 
         int status;
@@ -3692,7 +7231,7 @@ int main(int argc, char *argv[]) {
             break;
         }
 
-        int ret = poll(fds, 2, 20);
+        int ret = poll(fds, 2, cursor_trail_frame_active ? 8 : 20);
         if (ret < 0 && errno == EINTR) continue;
 
         if (fds[0].revents & POLLIN) {
@@ -3700,9 +7239,16 @@ int main(int argc, char *argv[]) {
                 cursor_blink_state = 1;
                 last_cursor_blink_us = get_time_us();
             }
-            char buf[16384];
-            ssize_t n;
-            while ((n = read(pty_master, buf, sizeof(buf))) > 0) {
+            // Single read per loop iteration (kitty-style, same fix as the
+            // Wayland loop): process one chunk, then fall through to
+            // render_frame() so intermediate states (progress bars,
+            // multi-line updates) are visible. The old while-drain loop
+            // processed ALL available data before rendering, so fast output
+            // like "aura -Syyu" was only ever seen in its final state.
+            // Use a smaller buffer (4KB) to get more frequent renders.
+            char buf[4096];
+            ssize_t n = read(pty_master, buf, sizeof(buf));
+            if (n > 0) {
                 // Record into Flight Log
                 if (flight_start_us == 0) flight_start_us = get_time_us();
                 uint64_t now = get_time_us();
@@ -3731,8 +7277,8 @@ int main(int argc, char *argv[]) {
                     scroll_offset = 0;
                     dirty_all = 1;
                 }
-            }
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+                           errno != EINTR)) {
                 running = 0;
             }
         }
@@ -3741,11 +7287,17 @@ int main(int argc, char *argv[]) {
             XEvent ev;
             XNextEvent(dpy, &ev);
             if (ev.type == KeyPress) {
-                char kbuf[32];
-                KeySym ksym;
-                int len = XLookupString(&ev.xkey, kbuf, sizeof(kbuf), &ksym, NULL);
-                unsigned int state = CLEAN_MASK(ev.xkey.state);
-                handle_key_press_event(ksym, state, kbuf, len);
+                int action = KBD_ACT_PRESS;
+                if (kbd_find_pressed(ev.xkey.keycode) >= 0) action = KBD_ACT_REPEAT;
+                kbd_mark_pressed(ev.xkey.keycode, 1);
+                handle_key_press_event(&ev.xkey, action);
+            } else if (ev.type == KeyRelease) {
+                if (kbd_find_pressed(ev.xkey.keycode) >= 0) {
+                    kbd_mark_pressed(ev.xkey.keycode, 0);
+                    handle_key_release_event(&ev.xkey);
+                }
+            } else if (ev.type == FocusIn) {
+                last_focus_us = get_time_us();
             } else if (ev.type == ButtonPress) {
                 if (replay_mode) continue;
                 int c = (ev.xbutton.x - padding_x) / char_w;
@@ -3798,16 +7350,24 @@ int main(int argc, char *argv[]) {
                     } else if (click_count >= 3) {
                         select_line_at(r);
                     } else {
+                        // kitty's mousemap: an existing (non-empty) selection
+                        // aborts the click's prompt action; otherwise move the
+                        // shell cursor to the click when at a prompt
+                        int had_selection = sel_active &&
+                                          (sel_start_r != sel_end_r || sel_start_c != sel_end_c);
                         sel_active = 1;
                         sel_start_c = sel_end_c = c;
                         sel_start_r = sel_end_r = r;
                         dirty_all = 1;
+                        if (!had_selection) move_cursor_to_click(c, r);
                     }
                 } else if (ev.xbutton.button == Button2) {
+                    clipboard_fetch_mode = CLIPBOARD_FETCH_PASTE;
                     XConvertSelection(dpy, XA_PRIMARY, atom_utf8, atom_sel_data, win, CurrentTime);
                 } else if (ev.xbutton.button == Button4) {
                     if (live_term.is_alt_screen) {
-                        pty_write(pty_master, "\x1b[A\x1b[A\x1b[A", 9);
+                        // In alt-screen: send Up arrow (scroll 1 line)
+                        pty_write(pty_master, "\x1b[A", 3);
                     } else {
                         scroll_offset += 3;
                         if (scroll_offset > hist_count) scroll_offset = hist_count;
@@ -3815,7 +7375,8 @@ int main(int argc, char *argv[]) {
                     }
                 } else if (ev.xbutton.button == Button5) {
                     if (live_term.is_alt_screen) {
-                        pty_write(pty_master, "\x1b[B\x1b[B\x1b[B", 9);
+                        // In alt-screen: send Down arrow (scroll 1 line)
+                        pty_write(pty_master, "\x1b[B", 3);
                     } else {
                         scroll_offset -= 3;
                         if (scroll_offset < 0) scroll_offset = 0;
@@ -3928,7 +7489,43 @@ int main(int argc, char *argv[]) {
                 }
                 XSendEvent(dpy, req->requestor, False, 0, (XEvent *)&se);
             } else if (ev.type == SelectionNotify) {
-                if (ev.xselection.property != None) {
+                if (clipboard_fetch_mode == CLIPBOARD_FETCH_QUERY) {
+                    clipboard_fetch_mode = CLIPBOARD_FETCH_NONE;
+                    char *encoded = NULL;
+                    int elen = 0;
+                    if (ev.xselection.property != None) {
+                        Atom type;
+                        int format;
+                        unsigned long nitems, bytes_after;
+                        unsigned char *prop = NULL;
+                        if (XGetWindowProperty(dpy, win, ev.xselection.property, 0, 65536, True,
+                                               AnyPropertyType, &type, &format, &nitems, &bytes_after, &prop) == Success) {
+                            if (prop && nitems > 0) {
+                                size_t enc_max = ((size_t)nitems + 2) / 3 * 4 + 8;
+                                encoded = malloc(enc_max);
+                                if (encoded) elen = b64_encode((char *)prop, nitems, encoded, enc_max);
+                            }
+                            if (prop) XFree(prop);
+                        }
+                    }
+                    if (pty_master >= 0) {
+                        if (encoded && elen > 0) {
+                            size_t rmax = (size_t)elen + 16;
+                            char *resp = malloc(rmax);
+                            if (resp) {
+                                int rlen = snprintf(resp, rmax, "\x1b]52;%c;%s\x1b\\",
+                                                    osc52_query_where, encoded);
+                                if (rlen > 0) pty_write(pty_master, resp, (size_t)rlen);
+                                free(resp);
+                            }
+                        } else {
+                            char empty[16];
+                            int el = snprintf(empty, sizeof(empty), "\x1b]52;%c;\x1b\\", osc52_query_where);
+                            if (el > 0) pty_write(pty_master, empty, (size_t)el);
+                        }
+                    }
+                    free(encoded);
+                } else if (ev.xselection.property != None) {
                     Atom type;
                     int format;
                     unsigned long nitems, bytes_after;

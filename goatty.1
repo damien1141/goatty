@@ -1,0 +1,246 @@
+.TH DWMTERM 1 "September 2026" "goatty" "User Commands"
+.SH NAME
+goatty \- ultra-minimal, low-latency CPU-framebuffer terminal emulator for DWM
+.SH SYNOPSIS
+.B goatty
+[\fB\-v\fR|\fB\-\-version\fR]
+[\fB\-h\fR|\fB\-\-help\fR]
+[\fB\-T\fR|\fB\-t\fR \fItitle\fR]
+[\fB\-d\fR|\fB\-\-working\-directory\fR \fIdir\fR]
+[\fB\-e\fR \fIcmd\fR [\fIargs...\fR]]
+.SH DESCRIPTION
+.B goatty
+(DWM Terminal) is an ultra-minimal, low-latency terminal emulator written in C99
+for the X Window System and native Wayland (xdg-shell). Designed specifically for seamless integration with
+dynamic window managers such as \fBdwm\fR (and \fBdwm-titus\fR),
+.B goatty
+delivers sub-millisecond input responsiveness and a resident memory footprint
+under 15 MB RSS.
+.PP
+Instead of complex GPU pipelines,
+.B goatty
+renders via MIT-SHM shared memory direct CPU framebuffer blits, eliminating
+render latency and resource bloat. It features bundled JetBrainsMono Nerd Font,
+X11 ICCCM/EWMH hints, full DWM window swallowing support, Quickshell ARGB
+status-bar icons, an integrated PTY flight recorder ("time machine"), and
+built-in Fastfetch and Starship prompt theme presets.
+.SH OPTIONS
+.TP
+.B \-d\fR, \fB\-\-working\-directory \fIdir\fR
+Set the initial working directory of the spawned shell or command.
+.TP
+\fB\-e\fR \fIcmd\fR [\fIargs...\fR]
+Execute \fIcmd\fR with the given arguments directly in the pseudo-terminal
+instead of spawning the default user shell. This option must be specified last
+on the command line.
+.TP
+\fB\-T\fR, \fB\-t\fR \fItitle\fR
+Set the initial window title to \fItitle\fR.
+.TP
+\fB\-s\fR, \fB\-\-font\-size \fIpt\fR
+Set the initial font size in points (6 to 72, default: 11). The face is sized with kitty's exact method (FT_Set_Char_Size with the display DPI), so cell metrics match kitty at the same point size.
+.TP
+\fB\-f\fR, \fB\-\-font \fIfamily\fR
+Set the font family name (e.g. "JetBrainsMono Nerd Font" or "JetBrainsMono Nerd Font").
+.TP
+\fB\-p\fR, \fB\-\-padding \fIpx\fR
+Set the internal window padding in pixels (0 to 100). The default margin is 21.75pt converted to pixels with the display DPI, matching kitty's window_margin_width; setting this overrides the default.
+.TP
+\fB\-v\fR, \fB\-\-version\fR
+Print version information and exit.
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print usage instructions and exit.
+.SH KEYBINDINGS
+.TP
+.B F1
+Toggle the Flight Recorder HUD Scrubber ("Time Machine"). When active, use
+.B Left
+and
+.B Right
+arrow keys to step backward and forward through your terminal history,
+.B Home
+to jump to session start, and
+.B End
+to return to the present. Pressing
+.B Escape
+or any input key exits scrubber mode.
+.TP
+.B Ctrl + Plus \fR(\fB=\fR)
+Increase font point size at runtime.
+.TP
+.B Ctrl + Minus \fR(\fB\-\fR)
+Decrease font point size at runtime.
+.TP
+.B Ctrl + 0
+Reset font size to the default (12 pt).
+.TP
+.B Shift + PageUp / Shift + PageDown
+Scroll up and down through the scrollback buffer.
+.TP
+.B Mouse Left Drag
+Highlight text to copy to the PRIMARY and CLIPBOARD selections.
+.TP
+.B Mouse Middle Click
+Paste from the PRIMARY selection.
+.SH KEYBOARD PROTOCOL
+.B goatty
+implements the
+.BR kitty " keyboard protocol (progressive enhancement)."
+By default all keys are sent with legacy xterm-compatible encodings.
+Applications can request richer key reporting with:
+.TP
+.B CSI > flags u
+Push the enhancement flags onto a stack (flags default to 0).
+.TP
+.B CSI < n u
+Pop
+.I n
+entries from the stack (default 1).
+.TP
+.B CSI ? u
+Query the current flags; the terminal replies with
+.BR CSI ? flags u.
+.TP
+.B CSI = flags ; mode u
+Set the flags. Mode 1 replaces, 2 ORs, 3 AND-NOTs.
+.PP
+Supported enhancement flags:
+.TP
+.B 0b1 (disambiguate)
+Ambiguous keys (Shift+Enter, Ctrl+i vs Tab, ...) are sent as unambiguous
+.B CSI u
+escape codes.
+.TP
+.B 0b10 (event types)
+Press, repeat and release events are reported as
+.BR CSI key ; mods : type u
+(type 1=press, 2=repeat, 3=release).
+.TP
+.B 0b100 (alternates)
+Shifted/alternate key code points are reported as sub-fields.
+.TP
+.B 0b1000 (all keys)
+Every key, including text keys, is sent as an escape code.
+.TP
+.B 0b10000 (text)
+Associated text is reported as code points in the third field (requires all keys).
+.TP
+.B 0b100000 (serials)
+A random serial identifying each event is reported as the fourth field.
+.PP
+Flag stacks are kept per screen: entering the alternate screen (DECSET
+1049/1047/47) switches to a separate stack and leaving it restores the main
+screen's, like kitty. DECARM (DECSET 8) is honored: with auto-repeat off,
+repeat events are discarded.
+.PP
+Set
+.B debug_keyboard = true
+in the configuration file (or
+.B GOATTY_DEBUG_KEYBOARD
+in the environment) to dump every encoded key event to stderr.
+.SH MOUSE
+.TP
+.BR Left-click
+Starts a selection; if the cursor is at a shell prompt (tracked via OSC 133
+prompt marks from fish, bash, or zsh), the cursor also moves to the clicked
+position, like kitty. Double-click selects a word, triple-click a line.
+.TP
+.BR Middle-click
+Pastes the PRIMARY selection.
+.TP
+.BR Wheel
+Scrolls the scrollback (or sends arrow keys on the alternate screen).
+When the application enables mouse tracking (DECSET 1000/1002, SGR 1006),
+presses, releases, and wheel events are forwarded to it as escape codes
+instead; hold Shift to bypass tracking and use the terminal's own handling.
+.SH RENDERING
+Text is shaped with HarfBuzz, so font ligatures (\fB=>\fR, \fB!=\fR, \fB->\fR, Nerd Font
+symbol ligatures) render as designed; the preferred font is
+.BR "JetBrainsMono Nerd Font Mono" .
+Character widths use locale-independent East Asian Width tables, so
+double-width Hanzi, kana, and Hangul occupy two cells even without a
+UTF-8 locale. Glyph hinting defaults to full, which snaps box-drawing
+lines to the pixel grid (no seams between cells); configure it with the
+.B hinting
+option below.
+.TP
+.B hinting = none | light | full
+FreeType hinting mode (default: full).
+.TP
+.B opacity = 0.0 .. 1.0
+Window transparency via
+.BR _NET_WM_WINDOW_OPACITY
+for wallpaper bleed under compositors (default: 1.0, opaque).
+.TP
+.B scrollback = N
+Scrollback buffer depth in lines, 256 to 262144 (default: 8192).
+.TP
+.B shell_integration = true | false
+Expose kitty's shell-integration directory to the child shell (default: true).
+Enables OSC 133 prompt marks for click-to-move-cursor on bash/zsh; fish 3.8+
+emits them natively regardless.
+.TP
+.B debug_keyboard = true
+Dump every key event sent to the pty to stderr.
+.SH DWM INTEGRATION
+.B goatty
+sets \fBWM_CLASS\fR to:
+.RS
+.nf
+res_name  = "goatty"
+res_class = "Dwmterm"
+.fi
+.RE
+To enable automatic window swallowing in \fBdwm\fR's \fIconfig.h\fR:
+.RS
+.nf
+/* class      instance    title       tags mask     isfloating   isterminal noswallow monitor */
+{ "Dwmterm",  NULL,       NULL,       0,            0,           1,         0,        -1 },
+.fi
+.RE
+.SH SIGNALS
+.TP
+.B SIGUSR1
+Reloads the color palette dynamically from \fI${XDG_CONFIG_HOME}/goatty/colors\fR
+(or \fI~/.config/goatty/colors\fR) and immediately repaints all active character cells
+and window backgrounds without session interruption.
+.SH ENVIRONMENT
+.TP
+.B GOATTY_DATADIR
+Overrides the system data directory for fonts and assets.
+.TP
+.B GOATTY_DEBUG_KEYBOARD
+When set, dump every key event sent to the pty to stderr (same as the
+.B debug_keyboard
+config option).
+.TP
+.B GOATTY_DEBUG_WAYLAND
+When set, log Wayland backend activity (seat capabilities, keymap compilation,
+key translation) to stderr.
+.TP
+.B WAYLAND_DISPLAY
+When set, and goatty was built with Wayland support (\fBwayland-client\fR,
+\fBxkbcommon\fR), select the native Wayland backend instead of X11. Unset it
+to force the X11 path.
+.SH FILES
+.TP
+.I ~/.config/goatty/config
+User configuration file defining typography (font_size, font_family), rendering
+(hinting, opacity, scrollback), cursor styling (style, blink, trail animation),
+and custom keybindings.
+.TP
+.I ~/.config/goatty/colors.example
+Documented template of the default 16-color ANSI palette.
+.TP
+.I ~/.config/goatty/colors
+Optional user palette configuration file defining background, foreground, selection,
+and ANSI colors 0 through 15.
+.TP
+.I /usr/local/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf
+Bundled JetBrainsMono Nerd Font installed system-wide via fontconfig.
+.TP
+.I /usr/local/share/goatty/fonts/JetBrainsMonoNerdFont-Regular.ttf
+Private fallback copy of JetBrainsMono Nerd Font.
+.SH AUTHORS
+Abs and contributors to the Titus DWM project.
