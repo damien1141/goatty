@@ -38,6 +38,15 @@ font_family = MesloLGS Nerd Font
 # opacity = 0.9         # window transparency 0.0-1.0 (wallpaper bleed under compositors)
 # scrollback = 16384    # scrollback lines (256-262144, default 8192)
 
+# Mouse Wheel in Alt-Screen Apps Without Mouse Tracking
+# When an alt-screen app (vim without mouse=a, mc, htop, ...) has not enabled
+# mouse reporting, wheel events used to be synthesized into Up/Down arrow keys,
+# which moved the app's cursor/selection instead of scrolling. Default is now
+# off: the wheel does nothing in that situation (matching kitty/alacritty/st).
+# Apps that DO track the mouse always receive real wheel events regardless.
+# Set to true to restore arrow synthesis for less/man-style line scrolling:
+# alt_screen_wheel_arrows = false
+
 # Keyboard debugging
 # Dump every key event sent to the pty (escape codes + modifier state) to stderr
 # debug_keyboard = true

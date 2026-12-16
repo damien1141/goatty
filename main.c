@@ -334,6 +334,7 @@ typedef struct {
     int csi_nparams;
     int csi_has_param;
     int csi_private;
+    int csi_has_dollar;   // '$' intermediate seen in this CSI (DECRQM syntax)
 
     char *osc_buf;  // lazily allocated; grows for large OSC 52 payloads
     size_t osc_len;
@@ -355,6 +356,16 @@ static int cols = DEFAULT_COLS;
 static int rows = DEFAULT_ROWS;
 static uint8_t *dirty = NULL;
 static int dirty_cap = 0;   // rows the dirty[] array can index (<= rows)
+
+// Rows rendered into pixels[] since the last Wayland commit. Recorded at draw
+// time — exactly where dirty[r] is cleared — so the set wayland_present()
+// copies/damages can never diverge from what was actually drawn (foot records
+// per-row damage this way). present_force_full covers dirty-all repaints,
+// refows, and rows too large to index: next commit then copies the whole frame.
+static uint8_t *rendered_rows = NULL;
+static int rendered_rows_cap = 0;
+static unsigned long rendered_since_commit = 0; // fast pending-check counter
+static int present_force_full = 0;
 static int dirty_all = 1;
 
 static inline void mark_line_dirty(int r, int max_r) {
@@ -475,12 +486,44 @@ enum MouseMode {
 };
 static int mouse_mode = MOUSE_MODE_OFF;
 static int mouse_sgr = 0;        // 1=SGR 1006 extended mode
+static int focus_tracking = 0;   // DECSET/DECRST 1004: report focus via \e[I / \e[O
+// Alt-screen wheel behavior when the app has NO mouse tracking enabled:
+// synthesize Up/Down arrow keys. Opt-in (default off, matching
+// kitty/alacritty/st): on by default it hijacked scrolling in TUIs like
+// vim/mc/ranger where arrows mean "move cursor", not "scroll".
+static int alt_screen_wheel_arrows = 0;
 static int bracketed_paste = 0;  // DECSET 2004
 static int default_cursor_style = 6;
 static int cursor_style = 6;     // DECSCUSR: 0=default, 1..2=block, 3..4=underline, 5..6=beam
 static int default_cursor_blink = 0;
 static int cursor_blink_enabled = 0;
 static int cursor_blink_state = 1;
+
+// Encode and send one mouse event to the pty in whichever protocol the app
+// enabled: SGR 1006 when available, else legacy X10. btn is the xterm-style
+// code (0/1/2 buttons, 3 release-motion, 64/65 wheel, |4 shift |8 meta
+// |16 control). Legacy encoding caps coordinates at 222 so the 32+value
+// bytes stay in range; previously wheel events (btn>=32) were silently
+// dropped in legacy mode.
+static void send_mouse_event(int btn, int c, int r, unsigned int xmods, int is_release) {
+    if (xmods & ShiftMask)   btn |= 4;
+    if (xmods & Mod1Mask)    btn |= 8;
+    if (xmods & ControlMask) btn |= 16;
+    char mbuf[32];
+    int mlen;
+    if (mouse_sgr) {
+        mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%d%c", btn, c + 1, r + 1,
+                        is_release ? 'm' : 'M');
+    } else {
+        // Clamp so the encoded position bytes (33+value) stay <= 254,
+        // keeping every byte out of the 0x80-0xFF range xterm avoids here.
+        int cc = (c > 221) ? 221 : c;
+        int rr = (r > 221) ? 221 : r;
+        mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", is_release ? 32 + 3 : 32 + btn,
+                        33 + cc, 33 + rr);
+    }
+    if (mlen > 0 && pty_master >= 0) pty_write(pty_master, mbuf, (size_t)mlen);
+}
 
 // Cursor trail animation settings (kitty-compatible option names)
 static void cursor_trail_reset(void);
@@ -821,7 +864,7 @@ static int fc_inited = 0;  // fontconfig stays up for runtime glyph fallback
 static FT_Face fallback_faces[MAX_FALLBACK_FACES];
 static int num_fallback_faces = 0;
 
-#define GLYPH_CACHE_SIZE 4096
+#define GLYPH_CACHE_SIZE 8192
 typedef struct {
     uint32_t codepoint;
     int width;
@@ -829,6 +872,8 @@ typedef struct {
     int left;
     int top;
     int is_color; // 0 = 8-bit alpha mask, 1 = 32-bit BGRA
+    uint8_t is_bold;    // weight of the cached face (prevents bold/normal cross-hits)
+    uint32_t last_used; // glyph_tick of last hit/insert, for LRU eviction
     uint8_t *bitmap;
 } CachedGlyph;
 
@@ -836,6 +881,9 @@ static CachedGlyph glyph_cache[GLYPH_CACHE_SIZE];
 
 // Flight Recorder & Time Machine
 #define MAX_FLIGHT_CHUNKS 4096
+// Per-slot ring buffer capacity; must be >= the per-iteration PTY read
+// buffers in both event loops so a chunk always fits without reallocating.
+#define FLIGHT_CHUNK_CAP 4096
 
 typedef struct {
     uint64_t ts_us;
@@ -901,8 +949,7 @@ static void destroy_framebuffer(void) {
 // hands to the Wayland presenter. Declared ahead of init_framebuffer, the
 // first function that branches on the backend.
 static int use_wayland = 0;
-static int wl_dirty_y0 = 0, wl_dirty_y1 = 0;
-static int wl_dirty_valid = 0;
+
 #endif
 
 static int init_framebuffer(int w, int h) {
@@ -1133,6 +1180,8 @@ static void clear_glyph_cache(void) {
         }
         glyph_cache[i].codepoint = 0;
         glyph_cache[i].is_color = 0;
+        glyph_cache[i].is_bold = 0;
+        glyph_cache[i].last_used = 0;
     }
 }
 
@@ -1207,19 +1256,63 @@ static int term_load_flags(void) {
     return flags;
 }
 
+// LRU bookkeeping for the glyph cache: glyph_tick is bumped on every lookup
+// and each entry records the tick of its last hit/insert. Eviction scans a
+// small window around a rotating hand, so a saturated table costs O(64)
+// instead of silently dropping glyphs (the old behavior returned NULL once
+// 16 probe slots were occupied, which made glyphs vanish under Nerd Font /
+// CJK load and forced synchronous FreeType work mid-frame).
+#define GLYPH_PROBE_WINDOW 16
+static uint32_t glyph_tick = 0;
+static int glyph_evict_hand = 0;
+
+static int evict_glyph_slot(void) {
+    int best = -1;
+    uint32_t best_age = 0;
+    for (int i = 0; i < 64; i++) {
+        int s = (glyph_evict_hand + i) % GLYPH_CACHE_SIZE;
+        if (glyph_cache[s].codepoint == 0) continue;
+        if (best < 0 || glyph_cache[s].last_used < best_age) {
+            best = s;
+            best_age = glyph_cache[s].last_used;
+        }
+    }
+    if (best < 0) return -1;   // nothing occupied: unreachable from get_glyph
+    free(glyph_cache[best].bitmap);
+    glyph_cache[best].bitmap = NULL;
+    glyph_cache[best].codepoint = 0;
+    glyph_evict_hand = (best + 1) % GLYPH_CACHE_SIZE;
+    return best;
+}
+
 static CachedGlyph *get_glyph(uint32_t cp, int bold) {
     if (cp == 0 || cp == ' ' || !ft_face) return NULL;
     // Use bold face if available and requested
     FT_Face primary_face = (bold && ft_face_bold) ? ft_face_bold : ft_face;
     uint32_t hash = (cp ^ (cp >> 16)) * 0x45D9F3B ^ (bold ? 0x80000000 : 0);
     uint32_t idx = hash % GLYPH_CACHE_SIZE;
+    glyph_tick++;
 
-    for (int i = 0; i < 16; i++) {
-        uint32_t slot = (idx + i) % GLYPH_CACHE_SIZE;
-        if (glyph_cache[slot].codepoint == cp) {
-            return &glyph_cache[slot];
+    // Probe for a cached hit or a free slot. The weight must be part of the
+    // match: bold and normal variants of one codepoint can land in each
+    // other's probe window, so comparing only the codepoint could hand a
+    // Bold bitmap to normal text (or vice versa).
+    uint32_t slot = idx;
+    int have_slot = 0;
+    for (int i = 0; i < GLYPH_PROBE_WINDOW && !have_slot; i++) {
+        uint32_t probe = (idx + i) % GLYPH_CACHE_SIZE;
+        if (glyph_cache[probe].codepoint == cp && glyph_cache[probe].is_bold == (bold ? 1 : 0)) {
+            glyph_cache[probe].last_used = glyph_tick;
+            return &glyph_cache[probe];
         }
-        if (glyph_cache[slot].codepoint == 0) {
+        if (glyph_cache[probe].codepoint == 0) { slot = probe; have_slot = 1; }
+    }
+    if (!have_slot) {
+        int victim = evict_glyph_slot();
+        if (victim < 0) return NULL;
+        slot = (uint32_t)victim;
+    }
+    {
             FT_UInt g_idx = FT_Get_Char_Index(primary_face, cp);
             FT_Face target_face = primary_face;
 
@@ -1329,10 +1422,10 @@ static CachedGlyph *get_glyph(uint32_t cp, int bold) {
                     glyph_cache[slot].bitmap = NULL;
                 }
             }
+            glyph_cache[slot].is_bold = bold ? 1 : 0;
+            glyph_cache[slot].last_used = glyph_tick;
             return &glyph_cache[slot];
-        }
     }
-    return NULL;
 }
 
 static uint32_t get_256_color(uint8_t idx) {
@@ -1588,6 +1681,25 @@ static void handle_sgr_internal(Terminal *t) {
     }
 }
 
+// DECRQM state report for a private mode: 1 = set, 2 = reset, 0 = not
+// recognized. Apps (xui/a1, tmux, neovim…) probe modes such as synchronized
+// output with CSI ? Pd $ p and only enable features when the terminal answers;
+// silence makes them fall back to "unsupported" and render non-atomically.
+static int decrqm_mode_state(const Terminal *t, int mode) {
+    switch (mode) {
+    case 2026: return in_sync_update ? 1 : 2;
+    case 25:   return t->cursor_visible ? 1 : 2;
+    case 47: case 1047: case 1049: return t->is_alt_screen ? 1 : 2;
+    case MOUSE_MODE_NORMAL: case MOUSE_MODE_BUTTON_EVENT: case MOUSE_MODE_ANY_EVENT:
+        return mouse_mode == mode ? 1 : 2;
+    case 1004: return focus_tracking ? 1 : 2;
+    case 1006: return mouse_sgr ? 1 : 2;
+    case 2004: return bracketed_paste ? 1 : 2;
+    case 1:    return app_cursor_keys ? 1 : 2;
+    default:   return 0;
+    }
+}
+
 static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_live) {
     int p1 = t->csi_has_param ? t->csi_params[0] : 0;
     int p2 = (t->csi_nparams >= 1) ? t->csi_params[1] : 0;
@@ -1832,6 +1944,8 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         mouse_mode = p;
                     } else if (p == 1006) {
                         mouse_sgr = 1;
+                    } else if (p == 1004) {
+                        focus_tracking = 1;
                     } else if (p == 2004) {
                         bracketed_paste = 1;
                     }
@@ -1907,6 +2021,8 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
                         mouse_mode = MOUSE_MODE_OFF;
                     } else if (p == 1006) {
                         mouse_sgr = 0;
+                    } else if (p == 1004) {
+                        focus_tracking = 0;
                     } else if (p == 2004) {
                         bracketed_paste = 0;
                     }
@@ -1973,8 +2089,21 @@ static void handle_csi_internal(Terminal *t, unsigned char final_char, int is_li
         case 'm':
             if (!t->csi_private) handle_sgr_internal(t);
             break;
+        case 'p': {
+            // DECRQM answer to CSI ? Pd $ p (see decrqm_mode_state). The
+            // response shape is what xui's capability parser recognizes:
+            // a CSI ending in 'p' carrying "?Pd" and ";Ps$".
+            if (t->csi_private == '?' && t->csi_has_dollar && is_live && pty_master >= 0) {
+                char resp[32];
+                int rlen = snprintf(resp, sizeof(resp), "\x1b[?%d;%d$p", p1, decrqm_mode_state(t, p1));
+                if (rlen > 0) pty_write(pty_master, resp, (size_t)rlen);
+            }
+            break;
+        }
         case 'q':
-            if (p1 >= 0 && p1 <= 6) {
+            // DECSCUSR is CSI Ps SP q — non-private only. Gate on that so
+            // probes like XTVERSION (CSI > 0 q) cannot clobber the style.
+            if (!t->csi_private && p1 >= 0 && p1 <= 6) {
                 cursor_style = p1;
                 if (p1 == 0) cursor_blink_enabled = default_cursor_blink;
                 else if (p1 == 1 || p1 == 3 || p1 == 5) cursor_blink_enabled = 1;
@@ -2335,6 +2464,7 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
                 t->csi_nparams = 0;
                 t->csi_has_param = 0;
                 t->csi_private = 0;
+                t->csi_has_dollar = 0;
                 memset(t->csi_params, 0, sizeof(t->csi_params));
             } else if (c == ']') {
                 t->state = STATE_OSC;
@@ -2391,6 +2521,8 @@ static void term_put_byte_internal(Terminal *t, unsigned char c, int is_live) {
             }
             if (c == '?' || c == '>' || c == '<' || c == '=') {
                 t->csi_private = c;
+            } else if (c == '$') {
+                t->csi_has_dollar = 1;   // DECRQM intermediate
             } else if (c >= '0' && c <= '9') {
                 // Clamp the accumulation: huge params ("ESC[99999999999H")
                 // would otherwise overflow int (UB). Values above ~1M are
@@ -2840,6 +2972,14 @@ static void reflow_terminal(void) {
     // If the realloc failed, dirty stays at its old (smaller) size; every
     // dirty[] access is guarded by dirty_cap, so rows past the old array
     // are simply treated as always-dirty.
+    uint8_t *new_rr = realloc(rendered_rows, rows * sizeof(uint8_t));
+    if (new_rr) { rendered_rows = new_rr; rendered_rows_cap = rows; }
+    // Geometry changed: shm slot contents no longer correspond to pixels[] at
+    // all — the next commit must copy and damage everything.
+    memset(rendered_rows, 0, (size_t)(rendered_rows_cap > 0 ? rendered_rows_cap : 0));
+    rendered_since_commit = 0;
+    present_force_full = 1;
+
     dirty_all = 1;
 
     if (live_term.cursor_x >= cols) live_term.cursor_x = cols - 1;
@@ -3323,13 +3463,45 @@ static void cursor_trail_tick(void) {
         for (int rr = r0; rr <= r1; rr++) {
             if (rr < dirty_cap) dirty[rr] = 1;
         }
-        trail_ghost_r0 = r0;
-        trail_ghost_r1 = r1;
+        // UNION of every row swept by a quad this episode, not just the last
+        // frame's extent: corners converge as they chase, so an early wide
+        // quad blends onto rows that later narrower frames never re-mark.
+        // Replacing the range here orphans those blends as permanent
+        // afterimages (worst after long jumps, where initial quads are widest).
+        if (trail_ghost_r0 < 0 || r0 < trail_ghost_r0) trail_ghost_r0 = r0;
+        if (r1 > trail_ghost_r1) trail_ghost_r1 = r1;
     } else {
         // Trail settled (or never started): clean the rows the last drawn
         // quad touched, or they keep the quad as a ghost
         trail_clear_ghosts();
     }
+}
+
+// ---- presentation pacing -------------------------------------------------
+// During PTY bursts both event loops used to render + blit once per 4KB
+// chunk: dozens of tiny X server round-trips (or Wayland commits) per frame
+// window, which serialized against input handling and felt janky. Blits are
+// now capped at ~125fps while data keeps arriving; dirty rows accumulate in
+// the meantime, so nothing is lost by deferring. When no more PTY data is
+// pending we render immediately, so keystroke echo and the final chunk never
+// wait on the pacing window.
+// Minimum interval between blits during bursts. The original jank fix used
+// 8ms, which added up to 8ms of echo latency to every render while output or
+// key-repeat was flowing; halved here (still caps blit storms at ~250fps).
+// Override with GOATTY_RENDER_PACING_US (0 disables pacing entirely and
+// restores per-chunk blitting).
+#define RENDER_MIN_INTERVAL_US 4000
+static uint64_t render_min_interval_us = RENDER_MIN_INTERVAL_US;
+static uint64_t last_blit_us = 0;   // stamped whenever pixels actually reach the screen
+
+static int render_pacing_allows(void) {
+    if (get_time_us() - last_blit_us >= render_min_interval_us) return 1;
+    struct pollfd pfd;
+    pfd.fd = pty_master;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) return 0;
+    return 1;
 }
 
 static void render_frame(void) {
@@ -3360,6 +3532,15 @@ static void render_frame(void) {
         // are treated as always-dirty: conservative, never OOB.
         if (!dirty_all && (r >= dirty_cap || !dirty[r])) continue;
         if (r < dirty_cap) dirty[r] = 0;
+        // foot-style draw-time damage record: this row's pixels are new since
+        // the last commit. Recorded exactly where drawing happens, so the set
+        // wayland_present() copies/damages cannot miss a drawn row.
+        if (rendered_rows && r < rendered_rows_cap) {
+            if (!rendered_rows[r]) rendered_since_commit++;
+            rendered_rows[r] = 1;
+        } else {
+            present_force_full = 1;   // row beyond indexable cap: force full frame
+        }
         rendered_any = 1;
 
         int cell_y0 = padding_y + r * char_h;
@@ -3683,28 +3864,20 @@ static void render_frame(void) {
         min_dirty_y = 0;
         max_dirty_y = win_h;
         rendered_any = 1;
+        present_force_full = 1;   // padding repaint covers rows no band names
         dirty_all = 0;
     }
 
     if (rendered_any && max_dirty_y > min_dirty_y) {
-#ifdef USE_WAYLAND
-        if (use_wayland) {
-            // Accumulate the dirty band across multiple render_frame() calls
-            // that happen before wayland_present() gets to flush. Without this,
-            // a second render before the first present would overwrite the
-            // first band, losing those pixels.
-            if (wl_dirty_valid) {
-                if (min_dirty_y < wl_dirty_y0) min_dirty_y = wl_dirty_y0;
-                if (max_dirty_y > wl_dirty_y1) max_dirty_y = wl_dirty_y1;
-            }
-            wl_dirty_y0 = min_dirty_y;
-            wl_dirty_y1 = max_dirty_y;
-            wl_dirty_valid = 1;
-        } else
+#if defined(USE_WAYLAND)
+        // Wayland needs nothing here: wayland_present() copies and damages
+        // from rendered_rows[], recorded at draw time above.
+        if (!use_wayland)
 #endif
         {
             blit_subimage(0, min_dirty_y, 0, min_dirty_y, win_w, max_dirty_y - min_dirty_y);
             XFlush(dpy);
+            last_blit_us = get_time_us();
         }
     }
 }
@@ -3971,6 +4144,10 @@ static void load_config_from_file(const char *config_path) {
             }
         } else if (strcasecmp(key, "keybind") == 0 || strcasecmp(key, "keybinding") == 0 || strcasecmp(key, "bind") == 0) {
             parse_keybind_line(clean_val);
+        } else if (strcasecmp(key, "alt_screen_wheel_arrows") == 0 ||
+                   strcasecmp(key, "wheel_alt_screen_arrows") == 0) {
+            alt_screen_wheel_arrows = (strcasecmp(clean_val, "true") == 0 || strcasecmp(clean_val, "1") == 0 ||
+                                       strcasecmp(clean_val, "yes") == 0 || strcasecmp(clean_val, "on") == 0);
         } else if (strcasecmp(key, "shell_integration") == 0 || strcasecmp(key, "shell-integration") == 0) {
             shell_integration = (strcasecmp(clean_val, "true") == 0 || strcasecmp(clean_val, "1") == 0 ||
                                  strcasecmp(clean_val, "yes") == 0 || strcasecmp(clean_val, "enabled") == 0);
@@ -5380,6 +5557,7 @@ static void cleanup_resources(pid_t child_pid) {
     free(replay_term.primary_grid); replay_term.primary_grid = NULL;
     free(replay_term.alt_grid); replay_term.alt_grid = NULL;
     free(dirty); dirty = NULL; dirty_cap = 0;
+    free(rendered_rows); rendered_rows = NULL; rendered_rows_cap = 0;
     free(sel_text); sel_text = NULL;
     free(live_term.osc_buf); live_term.osc_buf = NULL;
     free(replay_term.osc_buf); replay_term.osc_buf = NULL;
@@ -5575,13 +5753,22 @@ static int wl_running = 1;
 static int wl_seat_caps = 0;
 static int debug_wl = 0;          // GOATTY_DEBUG_WAYLAND
 
-// shm presentation buffer (double-buffered via release tracking)
-static int  wl_shm_fd = -1;
-static struct wl_shm_pool *wl_pool = NULL;
-static struct wl_buffer *wl_buf = NULL;
-static uint32_t *wl_buf_map = NULL;
+// shm presentation buffers (triple-buffered via per-slot release tracking)
+#define WL_NUM_BUFFERS 3
+typedef struct {
+    int fd;
+    struct wl_shm_pool *pool;
+    struct wl_buffer *buf;
+    uint32_t *map;
+    int released;
+} WlBufSlot;
+static WlBufSlot wl_slots[WL_NUM_BUFFERS];
 static int wl_buf_w = 0, wl_buf_h = 0, wl_buf_stride = 0;
-static int wl_buf_released = 1;
+// vsync pacing via wl_surface_frame: at most one commit may be in flight
+static struct wl_callback *wl_frame_cb = NULL;
+static int wl_frame_pending = 0;
+static uint64_t wl_frame_req_us = 0;
+static int wl_last_present_slot = -1;
 
 // xkbcommon keyboard state
 static struct xkb_context *xkb_ctx = NULL;
@@ -6105,7 +6292,7 @@ static void xdg_toplevel_configure(void *data, struct xdg_toplevel *top, int32_t
     // resize_terminal no-ops when the size is unchanged, which would skip
     // framebuffer allocation on the very first configure; guarantee it.
     if (!pixels) init_framebuffer(win_w, win_h);
-    if (!wl_buf || wl_buf_w != win_w || wl_buf_h != win_h) wayland_alloc_buffer();
+    if (!wl_slots[0].buf || wl_buf_w != win_w || wl_buf_h != win_h) wayland_alloc_buffer();
     dirty_all = 1;
     wl_have_size = 1;
 }
@@ -6179,26 +6366,45 @@ static void wl_kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
 static void wl_kb_enter(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf, struct wl_array *keys) {
     (void)data; (void)kb; (void)serial; (void)surf; (void)keys;
     last_focus_us = get_time_us();
+    if (focus_tracking && pty_master >= 0 && !replay_mode)
+        pty_write(pty_master, "\x1b[I", 3);
 }
 static void wl_kb_leave(void *data, struct wl_keyboard *kb, uint32_t serial, struct wl_surface *surf) {
     (void)data; (void)kb; (void)serial; (void)surf;
+    if (focus_tracking && pty_master >= 0 && !replay_mode)
+        pty_write(pty_master, "\x1b[O", 3);
 }
 
 // ---- buffer release ----
+// data points at the owning slot's released flag (see wayland_alloc_buffer)
 static void wl_buf_release(void *data, struct wl_buffer *buf) {
-    (void)data; (void)buf;
-    wl_buf_released = 1;
+    (void)buf;
+    if (data) *(int *)data = 1;
 }
+
+// ---- frame callback pacing ----
+static void wl_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)data; (void)time;
+    wl_frame_pending = 0;
+    if (wl_frame_cb == cb) wl_frame_cb = NULL;
+    if (cb) wl_callback_destroy(cb);
+}
+static const struct wl_callback_listener wl_frame_listener = { .done = wl_frame_done };
 
 // ---- shm buffer management ----
 static void wayland_free_buffer(void) {
-    if (wl_buf)       { wl_buffer_destroy(wl_buf);     wl_buf = NULL; }
-    if (wl_pool)      { wl_shm_pool_destroy(wl_pool);  wl_pool = NULL; }
-    if (wl_buf_map && wl_buf_map != MAP_FAILED)
-        munmap(wl_buf_map, (size_t)wl_buf_stride * (size_t)wl_buf_h);
-    wl_buf_map = NULL;
-    if (wl_shm_fd >= 0) { close(wl_shm_fd); wl_shm_fd = -1; }
+    for (int i = 0; i < WL_NUM_BUFFERS; i++) {
+        WlBufSlot *s = &wl_slots[i];
+        if (s->buf)  { wl_buffer_destroy(s->buf);     s->buf = NULL; }
+        if (s->pool) { wl_shm_pool_destroy(s->pool);  s->pool = NULL; }
+        if (s->map && s->map != MAP_FAILED)
+            munmap(s->map, (size_t)wl_buf_stride * (size_t)wl_buf_h);
+        s->map = NULL;
+        if (s->fd >= 0) { close(s->fd); s->fd = -1; }
+        s->released = 1;
+    }
     wl_buf_w = wl_buf_h = wl_buf_stride = 0;
+    wl_last_present_slot = -1;
 }
 
 static void wayland_alloc_buffer(void) {
@@ -6206,29 +6412,37 @@ static void wayland_alloc_buffer(void) {
     wayland_free_buffer();
     wl_buf_stride = win_w * 4;
     size_t size = (size_t)wl_buf_stride * (size_t)win_h;
-    wl_shm_fd = wl_memfd("goatty-shm");
-    if (wl_shm_fd < 0) {
-        char tmpl[] = "/tmp/goatty-shm-XXXXXX";
-        wl_shm_fd = mkstemp(tmpl);
-        if (wl_shm_fd >= 0) unlink(tmpl);
+    for (int i = 0; i < WL_NUM_BUFFERS; i++) {
+        WlBufSlot *s = &wl_slots[i];
+        char label[32];
+        snprintf(label, sizeof(label), "goatty-shm-%d", i);
+        s->fd = wl_memfd(label);
+        if (s->fd < 0) {
+            char tmpl[] = "/tmp/goatty-shm-XXXXXX";
+            s->fd = mkstemp(tmpl);
+            if (s->fd >= 0) unlink(tmpl);
+        }
+        if (s->fd < 0) { fprintf(stderr, "goatty: cannot create shm buffer fd\n"); wayland_free_buffer(); return; }
+        if (ftruncate(s->fd, (off_t)size) != 0) {
+            perror("goatty: ftruncate"); close(s->fd); s->fd = -1; wayland_free_buffer(); return;
+        }
+        s->map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, s->fd, 0);
+        if (s->map == MAP_FAILED) {
+            perror("goatty: mmap"); s->map = NULL; close(s->fd); s->fd = -1; wayland_free_buffer(); return;
+        }
+        s->pool = wl_shm_create_pool(wl_shm, s->fd, (int32_t)size);
+        if (!s->pool) { wayland_free_buffer(); return; }
+        s->buf = wl_shm_pool_create_buffer(s->pool, 0, (int32_t)win_w, (int32_t)win_h,
+                                           (int32_t)wl_buf_stride, WL_SHM_FORMAT_XRGB8888);
+        if (!s->buf) { wayland_free_buffer(); return; }
+        wl_buffer_add_listener(s->buf, &wl_buf_listeners, &s->released);
+        s->released = 1;
+        memset(s->map, 0, size);
     }
-    if (wl_shm_fd < 0) { fprintf(stderr, "goatty: cannot create shm buffer fd\n"); return; }
-    if (ftruncate(wl_shm_fd, (off_t)size) != 0) {
-        perror("goatty: ftruncate"); close(wl_shm_fd); wl_shm_fd = -1; return;
-    }
-    wl_buf_map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, wl_shm_fd, 0);
-    if (wl_buf_map == MAP_FAILED) {
-        perror("goatty: mmap"); wl_buf_map = NULL; close(wl_shm_fd); wl_shm_fd = -1; return;
-    }
-    wl_pool = wl_shm_create_pool(wl_shm, wl_shm_fd, (int32_t)size);
-    if (!wl_pool) { wayland_free_buffer(); return; }
-    wl_buf = wl_shm_pool_create_buffer(wl_pool, 0, (int32_t)win_w, (int32_t)win_h,
-                                       (int32_t)wl_buf_stride, WL_SHM_FORMAT_XRGB8888);
-    if (!wl_buf) { wayland_free_buffer(); return; }
-    wl_buffer_add_listener(wl_buf, &wl_buf_listeners, NULL);
+    // Dimensions are only published once every slot exists: callers compare
+    // win_w/h against these to decide whether a (re)allocation is needed.
     wl_buf_w = win_w; wl_buf_h = win_h;
-    wl_buf_released = 1;
-    memset(wl_buf_map, 0, size);
+    present_force_full = 1;   // fresh zeroed slots: first commit must be full-frame
 }
 
 static void wayland_set_title(const char *title) {
@@ -6286,16 +6500,7 @@ static void wayland_mouse_button(int button, int px, int py, unsigned int xmods,
 
     if (mouse_mode != MOUSE_MODE_OFF && !(xmods & ShiftMask)) {
         int btn = (button == 0) ? 0 : (button == 1) ? 1 : (button == 2) ? 2 : -1;
-        if (btn >= 0) {
-            if (xmods & ShiftMask)   btn |= 4;
-            if (xmods & Mod1Mask)    btn |= 8;
-            if (xmods & ControlMask) btn |= 16;
-            char mbuf[32]; int mlen;
-            if (mouse_sgr)      mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dM", btn, c + 1, r + 1);
-            else if (btn < 32)  mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + btn, 33 + c, 33 + r);
-            else                mlen = 0;
-            if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
-        }
+        if (btn >= 0) send_mouse_event(btn, c, r, xmods, 0);
         return;
     }
 
@@ -6341,13 +6546,7 @@ static void wayland_mouse_motion(int px, int py, unsigned int xmods) {
         else if (wl_btn_mask & 2) btn += 1;
         else if (wl_btn_mask & 4) btn += 2;
         else                      btn += 3;
-        if (xmods & ShiftMask)   btn |= 4;
-        if (xmods & Mod1Mask)    btn |= 8;
-        if (xmods & ControlMask) btn |= 16;
-        char mbuf[32]; int mlen;
-        if (mouse_sgr) mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dM", btn, c + 1, r + 1);
-        else           mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + btn, 33 + c, 33 + r);
-        if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
+        send_mouse_event(btn, c, r, xmods, 0);
         return;
     }
 
@@ -6371,15 +6570,7 @@ static void wayland_mouse_release(int button, int px, int py, unsigned int xmods
 
     if (mouse_mode != MOUSE_MODE_OFF && !(xmods & ShiftMask)) {
         int btn = (button == 0) ? 0 : (button == 1) ? 1 : (button == 2) ? 2 : -1;
-        if (btn >= 0) {
-            if (xmods & ShiftMask)   btn |= 4;
-            if (xmods & Mod1Mask)    btn |= 8;
-            if (xmods & ControlMask) btn |= 16;
-            char mbuf[32]; int mlen;
-            if (mouse_sgr) mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dm", btn, c + 1, r + 1);
-            else           mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + 3, 33 + c, 33 + r);
-            if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
-        }
+        if (btn >= 0) send_mouse_event(btn, c, r, xmods, 1);
         return;
     }
 
@@ -6464,11 +6655,36 @@ static void wl_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint3
     wl_axis_discrete = 0;  // consume: the next detent/tick sends its own
     if (amount == 0) return;
 
+    // Forward the wheel to the app when it has mouse tracking enabled —
+    // same rule as button events, Shift bypasses per xterm convention.
+    // Previously this path ignored mouse_mode entirely, so TUIs with mouse
+    // support never saw wheel events and goatty's synthesized arrows (or
+    // scrollback scrolling) moved their cursor instead.
+    {
+        unsigned int axmods = wayland_x11_mods();
+        if (mouse_mode != MOUSE_MODE_OFF && !(axmods & ShiftMask)) {
+            int c = (int)((wl_ptr_fx - padding_x) / char_w);
+            int r = (int)((wl_ptr_fy - padding_y) / char_h);
+            if (c < 0) c = 0;
+            if (c >= cols) c = cols - 1;
+            if (r < 0) r = 0;
+            if (r >= rows) r = rows - 1;
+            // xterm pairing: toward-older (amount<0) = wheel-up = button 64;
+            // toward-newest (amount>0) = wheel-down = button 65. Matches the
+            // X11 Button4/5 path and the arrow synthesis below.
+            send_mouse_event(amount > 0 ? 65 : 64, c, r, axmods, 0);
+            return;
+        }
+    }
+
     if (live_term.is_alt_screen) {
-        // In alt-screen: send Up/Down arrow (scroll 1 line)
-        const char *seq = (amount > 0) ? "\x1b[B" : "\x1b[A";
-        int reps = (amount > 0) ? amount : -amount;
-        for (int i = 0; i < reps; i++) pty_write(pty_master, seq, 3);
+        // In alt-screen with no tracking: optionally synthesize Up/Down
+        // arrows for line scrolling (opt-in; off = inert, like most terminals)
+        if (alt_screen_wheel_arrows) {
+            const char *seq = (amount > 0) ? "\x1b[B" : "\x1b[A";
+            int reps = (amount > 0) ? amount : -amount;
+            for (int i = 0; i < reps; i++) pty_write(pty_master, seq, 3);
+        }
     } else {
         scroll_offset -= amount;
         if (scroll_offset > hist_count) scroll_offset = hist_count;
@@ -6560,26 +6776,85 @@ static void wayland_handle_key(uint32_t keycode, uint32_t key_state, uint32_t ti
                          kbuf, klen, action);
 }
 
-// ---- presentation: copy the dirty band from pixels[] into the shm buffer ----
+// ---- presentation: commit rendered rows from pixels[] into the shm buffer ----
 static void wayland_present(void) {
-    if (!wl_surf || !wl_buf || !wl_buf_map) return;
-    if (!wl_dirty_valid || !wl_buf_released) return;
-    if (win_w != wl_buf_w || win_h != wl_buf_h) { wl_dirty_valid = 0; return; }
-    int y0 = wl_dirty_y0, y1 = wl_dirty_y1;
-    if (y0 < 0) y0 = 0;
-    if (y1 > win_h) y1 = win_h;
-    if (y1 <= y0) { wl_dirty_valid = 0; return; }
+    if (!wl_surf || !wl_slots[0].buf || !wl_slots[0].map) return;
+    // Buffer (re)allocation happens on configure; nothing to copy until then.
+    if (win_w != wl_buf_w || win_h != wl_buf_h) return;
+    if (!rendered_since_commit && !present_force_full) return;
+
+    // Extent of rows rendered since the last commit — recorded at draw time in
+    // render_frame, so it can never diverge from what pixels[] actually holds.
+    int first_r = -1, last_r = -1;
+    for (int r = 0; r < rendered_rows_cap; r++) {
+        if (rendered_rows[r]) { if (first_r < 0) first_r = r; last_r = r; }
+    }
+    // Vsync pacing: one commit per compositor frame callback, with a safety
+    // valve so a lost or never-arriving callback cannot stall us forever.
+    if (wl_frame_pending) {
+        if (get_time_us() - wl_frame_req_us < 50000ULL) return;
+        wl_frame_pending = 0;
+        if (wl_frame_cb) { wl_callback_destroy(wl_frame_cb); wl_frame_cb = NULL; }
+    }
+    int slot = -1;
+    // Prefer the buffer presented last: reusing it lets damage stay limited to
+    // the rows rendered since its commit. Only rotate when that one is still
+    // in flight with the compositor.
+    if (wl_last_present_slot >= 0 && wl_last_present_slot < WL_NUM_BUFFERS) {
+        WlBufSlot *p = &wl_slots[wl_last_present_slot];
+        if (p->released && p->buf && p->map) slot = wl_last_present_slot;
+    }
+    if (slot < 0) {
+        for (int i = 0; i < WL_NUM_BUFFERS; i++) {
+            if (wl_slots[i].released && wl_slots[i].buf && wl_slots[i].map) { slot = i; break; }
+        }
+    }
+    if (slot < 0) return;   // every buffer in flight: keep the record, retry next pass
+    WlBufSlot *s = &wl_slots[slot];
+    int rotate = (slot != wl_last_present_slot);
+    // Copy policy (foot's rule): a buffer that is not the one presented
+    // immediately before holds content older than the screen — copy the whole
+    // frame and damage full height. Same-slot reuse copies exactly the rows
+    // rendered since its last commit; everything else in it provably already
+    // matches what is on screen.
+    int do_full = present_force_full || rotate || first_r < 0;
+    int y0, y1;
+    if (do_full) {
+        y0 = 0; y1 = win_h;
+    } else {
+        y0 = padding_y + first_r * char_h; if (y0 < 0) y0 = 0;
+        y1 = padding_y + (last_r + 1) * char_h; if (y1 > win_h) y1 = win_h;
+    }
     for (int y = y0; y < y1; y++) {
-        memcpy(wl_buf_map + (size_t)y * (size_t)wl_buf_w,
+        memcpy(s->map + (size_t)y * (size_t)wl_buf_w,
                pixels + (size_t)y * (size_t)win_w,
                (size_t)win_w * sizeof(uint32_t));
     }
-    wl_dirty_valid = 0;
-    wl_buf_released = 0;
-    wl_surface_attach(wl_surf, wl_buf, 0, 0);
-    wl_surface_damage_buffer(wl_surf, 0, y0, win_w, y1 - y0);
+    s->released = 0;
+    wl_surface_attach(wl_surf, s->buf, 0, 0);
+    if (do_full) {
+        wl_surface_damage_buffer(wl_surf, 0, 0, win_w, win_h);
+    } else {
+        wl_surface_damage_buffer(wl_surf, 0, y0, win_w, y1 - y0);
+    }
+    // Commit consumed the record: everything above is now on its way to screen.
+    if (rendered_rows) memset(rendered_rows, 0, (size_t)rendered_rows_cap);
+    rendered_since_commit = 0;
+    present_force_full = 0;
+    wl_last_present_slot = slot;
     wl_surface_commit(wl_surf);
     wl_display_flush(wl_dpy);
+    last_blit_us = get_time_us();
+    // Request the next frame callback so further commits stay paced to the
+    // compositor refresh instead of firing as fast as we can write pixels.
+    if (!wl_frame_cb) {
+        wl_frame_cb = wl_surface_frame(wl_surf);
+        if (wl_frame_cb) {
+            wl_callback_add_listener(wl_frame_cb, &wl_frame_listener, NULL);
+            wl_frame_pending = 1;
+            wl_frame_req_us = last_blit_us;
+        }
+    }
 }
 
 // ---- event loop; mirrors the X11 loop. Returns child_alive (1 = shell still
@@ -6614,7 +6889,10 @@ static int wayland_run(pid_t child_pid) {
             if (now_blink - last_cursor_blink_us >= 500000ULL) {
                 last_cursor_blink_us = now_blink;
                 cursor_blink_state = !cursor_blink_state;
-                dirty_all = 1;
+                // Blinking only changes the single cell under the cursor,
+                // so dirty just that row instead of forcing a full-screen
+                // redraw (which showed up as periodic jank every 500ms).
+                mark_line_dirty(live_term.cursor_y, rows);
             }
         }
 
@@ -6632,8 +6910,12 @@ static int wayland_run(pid_t child_pid) {
             }
         }
         
-        render_frame();
-        wayland_present();
+        // Pace presentation during bursts; dirty rows accumulate until the
+        // next allowed render, so deferring never loses an update.
+        if (render_pacing_allows()) {
+            render_frame();
+            wayland_present();
+        }
 
         int status;
         pid_t wpid = waitpid(child_pid, &status, WNOHANG);
@@ -6675,18 +6957,23 @@ static int wayland_run(pid_t child_pid) {
             // before rendering, so fast output like "aura -Syyu" was only
             // ever seen in its final state.
             // Use a smaller buffer (4KB) to get more frequent renders.
-            char buf[4096];
+            char buf[FLIGHT_CHUNK_CAP];
             ssize_t n = read(pty_master, buf, sizeof(buf));
             if (n > 0) {
                 if (flight_start_us == 0) flight_start_us = get_time_us();
                 uint64_t now = get_time_us();
                 int f_idx = flight_head;
-                if (flight_log[f_idx].data) free(flight_log[f_idx].data);
                 flight_log[f_idx].ts_us = now;
-                flight_log[f_idx].data = malloc(n);
+                // Chunks are capped at FLIGHT_CHUNK_CAP (the read buffer
+                // size), so allocate each ring slot once and reuse it:
+                // no malloc/free churn on the hot path during bursts.
+                if (!flight_log[f_idx].data) {
+                    flight_log[f_idx].data = malloc(FLIGHT_CHUNK_CAP);
+                }
                 if (flight_log[f_idx].data) {
-                    flight_log[f_idx].len = n;
-                    memcpy(flight_log[f_idx].data, buf, n);
+                    uint32_t cpy = ((uint32_t)n < FLIGHT_CHUNK_CAP) ? (uint32_t)n : FLIGHT_CHUNK_CAP;
+                    flight_log[f_idx].len = cpy;
+                    memcpy(flight_log[f_idx].data, buf, cpy);
                 } else {
                     flight_log[f_idx].len = 0;
                 }
@@ -6730,6 +7017,11 @@ int main(int argc, char *argv[]) {
     init_gamma_lut();
     init_default_keybindings();
     if (getenv("GOATTY_DEBUG_KEYBOARD")) debug_keyboard = 1;
+    const char *pace_env = getenv("GOATTY_RENDER_PACING_US");
+    if (pace_env && *pace_env) {
+        long v = strtol(pace_env, NULL, 10);
+        if (v >= 0) render_min_interval_us = (uint64_t)v;
+    }
     const char *opt_title = NULL;
     const char *opt_dir = NULL;
     const char *opt_class = NULL;
@@ -7082,6 +7374,14 @@ int main(int argc, char *argv[]) {
     dirty_cap = rows;
     memset(dirty, 1, rows * sizeof(uint8_t));
 
+    rendered_rows = calloc(rows, sizeof(uint8_t));
+    if (!rendered_rows) {
+        fprintf(stderr, "goatty: failed to allocate rendered-rows buffer\n");
+        cleanup_resources(0);
+        return 1;
+    }
+    rendered_rows_cap = rows;
+
     struct winsize ws = { .ws_row = (unsigned short)rows, .ws_col = (unsigned short)cols, .ws_xpixel = (unsigned short)win_w, .ws_ypixel = (unsigned short)win_h };
     pid_t pid = forkpty(&pty_master, NULL, NULL, &ws);
     if (pid < 0) {
@@ -7209,12 +7509,17 @@ int main(int argc, char *argv[]) {
             if (now_blink - last_cursor_blink_us >= 500000ULL) {
                 last_cursor_blink_us = now_blink;
                 cursor_blink_state = !cursor_blink_state;
-                dirty_all = 1;
+                // Blinking only changes the single cell under the cursor,
+                // so dirty just that row instead of forcing a full-screen
+                // redraw (which showed up as periodic jank every 500ms).
+                mark_line_dirty(live_term.cursor_y, rows);
             }
         }
 
         cursor_trail_tick();
-        render_frame();
+        // Pace presentation during bursts; dirty rows accumulate until the
+        // next allowed render, so deferring never loses an update.
+        if (render_pacing_allows()) render_frame();
 
         int status;
         pid_t wpid = waitpid(pid, &status, WNOHANG);
@@ -7246,7 +7551,7 @@ int main(int argc, char *argv[]) {
             // processed ALL available data before rendering, so fast output
             // like "aura -Syyu" was only ever seen in its final state.
             // Use a smaller buffer (4KB) to get more frequent renders.
-            char buf[4096];
+            char buf[FLIGHT_CHUNK_CAP];
             ssize_t n = read(pty_master, buf, sizeof(buf));
             if (n > 0) {
                 // Record into Flight Log
@@ -7254,12 +7559,17 @@ int main(int argc, char *argv[]) {
                 uint64_t now = get_time_us();
 
                 int f_idx = flight_head;
-                if (flight_log[f_idx].data) free(flight_log[f_idx].data);
                 flight_log[f_idx].ts_us = now;
-                flight_log[f_idx].data = malloc(n);
+                // Chunks are capped at FLIGHT_CHUNK_CAP (the read buffer
+                // size), so allocate each ring slot once and reuse it:
+                // no malloc/free churn on the hot path during bursts.
+                if (!flight_log[f_idx].data) {
+                    flight_log[f_idx].data = malloc(FLIGHT_CHUNK_CAP);
+                }
                 if (flight_log[f_idx].data) {
-                    flight_log[f_idx].len = n;
-                    memcpy(flight_log[f_idx].data, buf, n);
+                    uint32_t cpy = ((uint32_t)n < FLIGHT_CHUNK_CAP) ? (uint32_t)n : FLIGHT_CHUNK_CAP;
+                    flight_log[f_idx].len = cpy;
+                    memcpy(flight_log[f_idx].data, buf, cpy);
                 } else {
                     flight_log[f_idx].len = 0;
                 }
@@ -7298,6 +7608,11 @@ int main(int argc, char *argv[]) {
                 }
             } else if (ev.type == FocusIn) {
                 last_focus_us = get_time_us();
+                if (focus_tracking && pty_master >= 0 && !replay_mode)
+                    pty_write(pty_master, "\x1b[I", 3);
+            } else if (ev.type == FocusOut) {
+                if (focus_tracking && pty_master >= 0 && !replay_mode)
+                    pty_write(pty_master, "\x1b[O", 3);
             } else if (ev.type == ButtonPress) {
                 if (replay_mode) continue;
                 int c = (ev.xbutton.x - padding_x) / char_w;
@@ -7315,22 +7630,7 @@ int main(int argc, char *argv[]) {
                     else if (ev.xbutton.button == Button4) btn = 64;
                     else if (ev.xbutton.button == Button5) btn = 65;
 
-                    if (btn >= 0) {
-                        if (ev.xbutton.state & ShiftMask) btn |= 4;
-                        if (ev.xbutton.state & Mod1Mask) btn |= 8;
-                        if (ev.xbutton.state & ControlMask) btn |= 16;
-
-                        char mbuf[32];
-                        int mlen;
-                        if (mouse_sgr) {
-                            mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dM", btn, c + 1, r + 1);
-                        } else if (btn < 32) {
-                            mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + btn, 33 + c, 33 + r);
-                        } else {
-                            mlen = 0;
-                        }
-                        if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
-                    }
+                    if (btn >= 0) send_mouse_event(btn, c, r, ev.xbutton.state, 0);
                     continue;
                 }
 
@@ -7366,8 +7666,8 @@ int main(int argc, char *argv[]) {
                     XConvertSelection(dpy, XA_PRIMARY, atom_utf8, atom_sel_data, win, CurrentTime);
                 } else if (ev.xbutton.button == Button4) {
                     if (live_term.is_alt_screen) {
-                        // In alt-screen: send Up arrow (scroll 1 line)
-                        pty_write(pty_master, "\x1b[A", 3);
+                        // Alt-screen without tracking: opt-in arrow synthesis
+                        if (alt_screen_wheel_arrows) pty_write(pty_master, "\x1b[A", 3);
                     } else {
                         scroll_offset += 3;
                         if (scroll_offset > hist_count) scroll_offset = hist_count;
@@ -7375,8 +7675,7 @@ int main(int argc, char *argv[]) {
                     }
                 } else if (ev.xbutton.button == Button5) {
                     if (live_term.is_alt_screen) {
-                        // In alt-screen: send Down arrow (scroll 1 line)
-                        pty_write(pty_master, "\x1b[B", 3);
+                        if (alt_screen_wheel_arrows) pty_write(pty_master, "\x1b[B", 3);
                     } else {
                         scroll_offset -= 3;
                         if (scroll_offset < 0) scroll_offset = 0;
@@ -7437,20 +7736,7 @@ int main(int argc, char *argv[]) {
                     else if (ev.xbutton.button == Button2) btn = 1;
                     else if (ev.xbutton.button == Button3) btn = 2;
 
-                    if (btn >= 0) {
-                        if (ev.xbutton.state & ShiftMask) btn |= 4;
-                        if (ev.xbutton.state & Mod1Mask) btn |= 8;
-                        if (ev.xbutton.state & ControlMask) btn |= 16;
-
-                        char mbuf[32];
-                        int mlen;
-                        if (mouse_sgr) {
-                            mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[<%d;%d;%dm", btn, c + 1, r + 1);
-                        } else {
-                            mlen = snprintf(mbuf, sizeof(mbuf), "\x1b[M%c%c%c", 32 + 3, 33 + c, 33 + r);
-                        }
-                        if (mlen > 0) pty_write(pty_master, mbuf, (size_t)mlen);
-                    }
+                    if (btn >= 0) send_mouse_event(btn, c, r, ev.xbutton.state, 1);
                     continue;
                 }
 

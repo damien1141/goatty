@@ -2614,6 +2614,201 @@ static void test_count_arrow_presses(void) {
     TEST_PASS();
 }
 
+// ---- Mouse event encoding (send_mouse_event) ----
+// pty_master is redirected to a pipe so encoded sequences can be read back
+// and compared byte-for-byte.
+
+static void test_mouse_event_sgr_encoding(void) {
+    tests_run++;
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+    mouse_mode = MOUSE_MODE_ANY_EVENT;
+    mouse_sgr = 1;
+
+    send_mouse_event(64, 4, 2, 0, 0);   // wheel-up over cell (col 5, row 3)
+    char buf[32];
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    assert(n == 10 && memcmp(buf, "\x1b[<64;5;3M", 10) == 0);
+
+    send_mouse_event(0, 0, 0, ShiftMask | ControlMask, 0);  // press with shift+ctrl: btn 0|4|16=20
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n == 10 && memcmp(buf, "\x1b[<20;1;1M", 10) == 0);
+
+    pty_master = saved_pty;
+    mouse_sgr = 0;
+    close(fds[0]);
+    close(fds[1]);
+    TEST_PASS();
+}
+
+static void test_mouse_event_x10_legacy_encoding(void) {
+    tests_run++;
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+    mouse_mode = MOUSE_MODE_NORMAL;
+    mouse_sgr = 0;
+
+    send_mouse_event(65, 4, 2, 0, 0);   // wheel-down: previously DROPPED in legacy mode
+    char want[6] = { (char)0x1b, '[', 'M', (char)(32 + 65), (char)(33 + 4), (char)(33 + 2) };
+    char buf[8];
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    assert(n == 6 && memcmp(buf, want, 6) == 0);
+
+    // Coordinates beyond the legacy printable range clamp so position bytes
+    // stay <= 254 (33 + 221)
+    send_mouse_event(64, 300, 400, 0, 0);
+    char want2[6] = { (char)0x1b, '[', 'M', (char)(32 + 64), (char)(33 + 221), (char)(33 + 221) };
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n == 6 && memcmp(buf, want2, 6) == 0);
+
+    pty_master = saved_pty;
+    close(fds[0]);
+    close(fds[1]);
+    TEST_PASS();
+}
+
+static void test_mouse_event_release_encoding(void) {
+    tests_run++;
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+    mouse_mode = MOUSE_MODE_NORMAL;
+
+    // SGR release: lowercase 'm' terminator, meta modifier bit set
+    mouse_sgr = 1;
+    send_mouse_event(0, 9, 19, Mod1Mask, 1);   // btn 0|8=8 at col 10 row 20
+    char buf[32];
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    assert(n == 11 && memcmp(buf, "\x1b[<8;10;20m", 11) == 0);
+
+    // Legacy release: fixed button code 3 (32+3), unchanged from old behavior
+    mouse_sgr = 0;
+    send_mouse_event(2, 1, 1, 0, 1);
+    char want[6] = { (char)0x1b, '[', 'M', (char)(32 + 3), (char)34, (char)34 };
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n == 6 && memcmp(buf, want, 6) == 0);
+
+    pty_master = saved_pty;
+    close(fds[0]);
+    close(fds[1]);
+    TEST_PASS();
+}
+
+static void test_alt_screen_wheel_arrows_config(void) {
+    tests_run++;
+    // Note: mkstemp rewrites the template in place, so generate the name once
+    // and reuse it via fopen for the second round (same pattern as the other
+    // config-parsing tests).
+    char tmp_file[] = "/tmp/dwmterm_wheel_test_XXXXXX";
+    int fd = mkstemp(tmp_file);
+    assert(fd >= 0);
+    FILE *f = fdopen(fd, "w");
+    assert(f != NULL);
+    fprintf(f, "alt_screen_wheel_arrows = true\n");
+    fclose(f);
+
+    load_config_from_file(tmp_file);
+    assert(alt_screen_wheel_arrows == 1);
+
+    f = fopen(tmp_file, "w");
+    assert(f != NULL);
+    fprintf(f, "alt_screen_wheel_arrows = false\n");
+    fclose(f);
+
+    load_config_from_file(tmp_file);
+    unlink(tmp_file);
+    assert(alt_screen_wheel_arrows == 0);
+    TEST_PASS();
+}
+
+// ---- DECRQM / capability probes ----
+
+static void test_decrqm_reports_modes(void) {
+    tests_run++;
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int saved_pty = pty_master;
+    pty_master = fds[1];
+    Terminal term;
+    term_init(&term, 80, 24);
+    char buf[32];
+
+    // Unknown mode -> Ps=0 (not recognized)
+    feed_bytes(&term, "\x1b[?9999$p");
+    ssize_t n = read(fds[0], buf, sizeof(buf));
+    assert(n == 11 && memcmp(buf, "\x1b[?9999;0$p", 11) == 0);
+
+    // Synchronized output while reset -> Ps=2 (this is what lets xui/a1
+    // enable atomic BSU/Esu frame wrapping)
+    feed_bytes(&term, "\x1b[?2026$p");
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n == 11 && memcmp(buf, "\x1b[?2026;2$p", 11) == 0);
+
+    feed_bytes(&term, "\x1b[?2026h");
+    assert(in_sync_update == 1);
+    feed_bytes(&term, "\x1b[?2026$p");
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n == 11 && memcmp(buf, "\x1b[?2026;1$p", 11) == 0);
+    feed_bytes(&term, "\x1b[?2026l");
+    assert(in_sync_update == 0);
+
+    // No answer without the '$' intermediate or without the '?' prefix:
+    // neither is DECRQM syntax.
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    feed_bytes(&term, "\x1b[?25p");     // missing '$'
+    feed_bytes(&term, "\x1b[2026$p");   // missing '?'
+    n = read(fds[0], buf, sizeof(buf));
+    assert(n < 0);
+
+    pty_master = saved_pty;
+    close(fds[0]);
+    close(fds[1]);
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_focus_tracking_decset(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+    feed_bytes(&term, "\x1b[?1004h");
+    assert(focus_tracking == 1);
+    feed_bytes(&term, "\x1b[?1004l");
+    assert(focus_tracking == 0);
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
+static void test_xtversion_probe_keeps_cursor_style(void) {
+    tests_run++;
+    Terminal term;
+    term_init(&term, 80, 24);
+    int saved_style = cursor_style;
+
+    // Legitimate DECSCUSR still applies (CSI Ps SP q / CSI Ps q)
+    feed_bytes(&term, "\x1b[3q");
+    assert(cursor_style == 3);
+
+    // xui's XTVERSION probe must not clobber the user's cursor style
+    feed_bytes(&term, "\x1b[>0q");
+    assert(cursor_style == 3);
+
+    cursor_style = saved_style;
+    free(term.primary_grid);
+    free(term.alt_grid);
+    free(term.prompt_kind);
+    TEST_PASS();
+}
+
 static void test_shell_integration_config(void) {
     tests_run++;
     char tmp_file[] = "/tmp/dwmterm_si_test_XXXXXX";
@@ -3276,6 +3471,13 @@ int main(void) {
     test_sgr_extreme_params();
     test_rep_huge_count();
     test_dcs_apc_swallowed();
+    test_mouse_event_sgr_encoding();
+    test_mouse_event_x10_legacy_encoding();
+    test_mouse_event_release_encoding();
+    test_alt_screen_wheel_arrows_config();
+    test_decrqm_reports_modes();
+    test_focus_tracking_decset();
+    test_xtversion_probe_keeps_cursor_style();
 
     printf("====================================================\n");
     printf("All %d/%d tests passed successfully!\n", tests_passed, tests_run);
